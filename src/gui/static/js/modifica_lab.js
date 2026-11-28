@@ -33,7 +33,17 @@ function menuInterfaccia(dev, iface) {
 }
 
 function cambiaIp(d, it) {
-  if (!it.ip) return avviso(`${d.nome} ${it.dev} non ha un IP nello startup: aggiungilo con "File a righe".`);
+  if (!it.ip) {
+    const subnet = subnetDellaLan(S.lab, it.lan);
+    return apriOperazione({
+      operazione: 'ip_interfaccia', titolo: `IP di ${d.nome} ${it.dev}`,
+      spiegazione: `${it.dev} è sulla LAN ${it.lan} ma lo startup non le dà un IP: viene aggiunta la riga "ip address add".` + (subnet ? ` L'IP proposto è il primo libero di ${subnet}.` : ' La LAN non ha una subnet: scrivi l\'IP con la maschera.'),
+      fissi: {dispositivo: d.nome, dev: it.dev},
+      schema: [{nome: 'nuovo', etichetta: 'IP', obbligatorio: true, segnaposto: 'es. 5 oppure 10.0.0.5/24'}],
+      valori: {nuovo: subnet ? primoIpLibero(subnet, ipUsati(S.lab)) : ''},
+      prepara: v => ({nuovo: subnet ? ipDelModulo(v.nuovo, subnet) : String(v.nuovo).trim()}),
+    });
+  }
   apriOperazione({
     operazione: 'ip_interfaccia', titolo: `IP di ${d.nome} ${it.dev}`,
     spiegazione: `Adesso ${it.ip} (LAN ${it.lan}). Basta l'ultimo numero: il resto viene dalla subnet. Il nuovo IP prende il posto del vecchio ovunque compare (gateway, neighbor BGP, ...).`,
@@ -84,10 +94,11 @@ function togliInterfaccia(d, it) {
     operazione: 'togli_interfaccia', titolo: `Togli ${d.nome} ${it.dev}`,
     spiegazione: `Toglie la riga di lab.conf, l'IP nello startup, le rotte e il blocco interface di ${it.dev}; le interfacce dopo vengono rinumerate.`,
     fissi: {nome: d.nome, dev: it.dev},
-    schema: d.demoni.includes('bgpd') || d.tipo !== 'router'
-      ? [{nome: 'togli_neighbor', etichetta: 'Togli anche i neighbor degli altri router che puntano a questo IP', tipo: 'si_no'}] : [],
-    valori: {togli_neighbor: true},
-    prepara: v => ({togli_neighbor: v.togli_neighbor !== false}),
+    schema: (d.demoni.includes('bgpd') || d.tipo !== 'router'
+      ? [{nome: 'togli_neighbor', etichetta: 'Togli anche i neighbor degli altri router che puntano a questo IP', tipo: 'si_no'}] : [])
+      .concat([{nome: 'pulisci_riferimenti', etichetta: 'Togli anche quello che resta senza uso: gateway, rotte, resolver e record DNS che usavano questo IP, route-map e liste', tipo: 'si_no'}]),
+    valori: {togli_neighbor: true, pulisci_riferimenti: true},
+    prepara: v => ({togli_neighbor: v.togli_neighbor !== false, pulisci_riferimenti: v.pulisci_riferimenti !== false}),
   });
 }
 
@@ -151,11 +162,12 @@ function azioniDispositivo(d) {
   const ha = p => d.demoni.includes(p + 'd');
   if (d.tipo !== 'router') a.push(['gateway', 'Gateway'], ['resolver', 'Resolver']);
   if (d.tipo === 'dns' && (d.zone || []).some(z => z[0] === '.' && z[1] === 'master')) a.push(['delega', 'Delega una zona']);
+  if (d.tipo === 'dns') a.push(['zona_dns', 'Aggiungi zona'], ['record_dns', 'Record A'], ['ricorsione_dns', 'Ricorsione e DNSSEC']);
   if (d.tipo === 'router' && d.asn) a.push(['as', 'Cambia AS']);
   if (d.tipo === 'router') for (const p of ['ospf', 'rip', 'bgp'])
     a.push(ha(p) ? [`togli:${p}`, `Togli ${p.toUpperCase()}`] : [`aggiungi:${p}`, `Aggiungi ${p.toUpperCase()}`]);
   a.push(['loopback', 'Aggiungi loopback']);
-  if (d.tipo === 'router' && ha('bgp')) a.push(['network', 'Network BGP'], ['policy', 'Policy BGP']);
+  if (d.tipo === 'router' && ha('bgp')) a.push(['network', 'Network BGP'], ['network_togli', 'Togli network'], ['network_cambia', 'Cambia network'], ['policy', 'Policy BGP']);
   if (d.tipo === 'router' && (ha('bgp') || ha('ospf') || ha('rip'))) a.push(['default', 'Default route']);
   if (d.tipo === 'router' && ha('bgp') && (ha('ospf') || ha('rip'))) a.push(['ridistribuzione', 'Ridistribuzione BGP → IGP']);
   a.push(['diagnosi', 'Diagnostica'], ['righe', 'File a righe'], ['togli', 'Togli il dispositivo']);
@@ -180,7 +192,12 @@ async function azioneDispositivo(dev, az) {
     else if (az === 'loopback') loopback(d);
     else if (az === 'resolver') await resolver(d);
     else if (az === 'delega') await delega(d);
+    else if (az === 'zona_dns') await zonaDns(d);
+    else if (az === 'record_dns') await recordDns(d);
+    else if (az === 'ricorsione_dns') await ricorsioneDns(d);
     else if (az === 'network') await networkBgp(d.nome);
+    else if (az === 'network_togli') await cambiaNetwork(d, true);
+    else if (az === 'network_cambia') await cambiaNetwork(d, false);
     else if (az === 'policy') await menuPolicy(d.nome);
     else if (az === 'default') menuDefault(d);
     else if (az === 'ridistribuzione') await ridistribuzione(d);
@@ -205,11 +222,12 @@ async function gateway(d) {
     operazione: 'gateway', titolo: `Gateway di ${d.nome}`,
     spiegazione: `Adesso: ${o.attuale || 'nessuno'}.`,
     fissi: {dispositivo: d.nome},
-    schema: [{nome: 'scelto', etichetta: 'Gateway', tipo: 'scelta', obbligatorio: true, opzioni: [...cand, ['__altro', 'un altro IP']]},
+    schema: [{nome: 'scelto', etichetta: 'Gateway', tipo: 'scelta', obbligatorio: true, opzioni: [...cand, ['__altro', 'un altro IP'], ['__nessuno', 'nessuno (togli il gateway)']]},
              {nome: 'altro', etichetta: 'Altro IP', segnaposto: 'es. 10.0.0.254', aiuto: 'Solo se hai scelto "un altro IP".'},
              {nome: 'forza', etichetta: 'Anche se è fuori dalla rete delle sue interfacce', tipo: 'si_no'}],
     valori: {scelto: (cand.find(c => c[0] === o.attuale) || cand[0] || ['__altro'])[0], forza: false},
     prepara: v => {
+      if (v.scelto === '__nessuno') return {gw: ''};
       const gw = v.scelto === '__altro' ? String(v.altro || '').trim() : v.scelto;
       if (!gw) throw new Error('Scrivi l\'IP del gateway.');
       return {gw, forza: !!v.forza};
@@ -265,9 +283,10 @@ function togliProtocollo(d, proto) {
     operazione: 'togli_protocollo', titolo: `Togli ${P} da ${d.nome}`,
     spiegazione: `Toglie il blocco router ${proto}, le righe redistribute ${proto} e spegne il demone.`,
     fissi: {router: d.nome, proto},
-    schema: proto === 'bgp' ? [{nome: 'anche_sui_vicini', etichetta: `Togli anche i neighbor degli altri router verso ${d.nome}`, tipo: 'si_no'}] : [],
-    valori: {anche_sui_vicini: true},
-    prepara: v => (proto === 'bgp' ? {anche_sui_vicini: v.anche_sui_vicini !== false} : {}),
+    schema: proto === 'bgp' ? [{nome: 'anche_sui_vicini', etichetta: `Togli anche i neighbor degli altri router verso ${d.nome}`, tipo: 'si_no'},
+      {nome: 'pulisci_riferimenti', etichetta: 'Togli anche le route-map e le liste che restano senza uso', tipo: 'si_no'}] : [],
+    valori: {anche_sui_vicini: true, pulisci_riferimenti: true},
+    prepara: v => (proto === 'bgp' ? {anche_sui_vicini: v.anche_sui_vicini !== false, pulisci_riferimenti: v.pulisci_riferimenti !== false} : {}),
     subito: proto !== 'bgp',
   });
 }
@@ -278,11 +297,12 @@ async function togliDispositivo(d) {
     .filter(Boolean).join('; ');
   apriOperazione({
     operazione: 'togli_dispositivo', titolo: `Togli ${d.nome}`,
-    spiegazione: `Toglie le righe di lab.conf, la cartella e i file di ${d.nome}.` + (note ? ` Attenzione: ${note} (restano da sistemare).` : ''),
+    spiegazione: `Toglie le righe di lab.conf, la cartella e i file di ${d.nome}.` + (note ? ` Attenzione: ${note}.` : ''),
     fissi: {nome: d.nome},
-    schema: o.neighbor.length ? [{nome: 'togli_neighbor', etichetta: `Togli anche i neighbor verso ${d.nome} su ${o.neighbor.join(', ')}`, tipo: 'si_no'}] : [],
-    valori: {togli_neighbor: true},
-    prepara: v => ({togli_neighbor: v.togli_neighbor !== false}),
+    schema: (o.neighbor.length ? [{nome: 'togli_neighbor', etichetta: `Togli anche i neighbor verso ${d.nome} su ${o.neighbor.join(', ')}`, tipo: 'si_no'}] : [])
+      .concat([{nome: 'pulisci_riferimenti', etichetta: 'Togli anche quello che resta senza uso: gateway, rotte, resolver e record DNS che usavano i suoi IP, route-map e liste', tipo: 'si_no'}]),
+    valori: {togli_neighbor: true, pulisci_riferimenti: true},
+    prepara: v => ({togli_neighbor: v.togli_neighbor !== false, pulisci_riferimenti: v.pulisci_riferimenti !== false}),
   });
 }
 
@@ -364,6 +384,21 @@ async function confNetwork(router, titolo) {
       };
     },
   };
+}
+
+async function cambiaNetwork(d, togli) {
+  const info = (await opzioni('network_bgp', {router: d.nome}))[d.nome];
+  if (!info.presenti.length) throw new Error(`${d.nome} non annuncia ancora nessuna network in BGP.`);
+  apriOperazione({
+    operazione: 'network_bgp', titolo: `${togli ? 'Togli' : 'Cambia'} una network BGP di ${d.nome}`,
+    spiegazione: togli ? 'Toglie la riga network dal blocco router bgp.'
+      : 'Cambia la riga network e, se nessun altro router annuncia la vecchia rete, anche prefix-list e access-list dei router del lab che la citano.',
+    fissi: {router: d.nome, azione: togli ? 'rimuovi' : 'modifica'},
+    schema: [{nome: 'rete', etichetta: 'Network annunciata', tipo: 'scelta', obbligatorio: true, opzioni: info.presenti},
+             ...(togli ? [] : [{nome: 'nuova', etichetta: 'Nuova rete', obbligatorio: true, segnaposto: 'es. 20.20.0.0/16'}])],
+    valori: {rete: info.presenti[0]},
+    prepara: v => ({reti: [v.rete], ...(togli ? {} : {nuova_rete: String(v.nuova || '').trim()})}),
+  });
 }
 
 function loopback(d) {
@@ -451,14 +486,71 @@ async function resolver(d) {
     operazione: 'resolver', titolo: `Resolver di ${d.nome}`,
     spiegazione: `Adesso: ${attuale || 'nessuno'}. Scrive "nameserver <IP>" in ${d.nome}/etc/resolv.conf.`,
     fissi: {dispositivo: d.nome},
-    schema: [{nome: 'scelto', etichetta: 'Server DNS', tipo: 'scelta', obbligatorio: true, opzioni: [...cand, ['__altro', 'un altro IP']]},
+    schema: [{nome: 'scelto', etichetta: 'Server DNS', tipo: 'scelta', obbligatorio: true, opzioni: [...cand, ['__altro', 'un altro IP'], ['__nessuno', 'nessuno (togli il resolver)']]},
              {nome: 'altro', etichetta: 'Altro IP', segnaposto: 'es. 9.9.9.9', aiuto: 'Solo se hai scelto "un altro IP".'}],
     valori: {scelto: (cand.find(c => c[0] === attuale) || cand[0] || ['__altro'])[0]},
     prepara: v => {
+      if (v.scelto === '__nessuno') return {ip: ''};
       const ip = v.scelto === '__altro' ? String(v.altro || '').trim() : v.scelto;
       if (!ip) throw new Error('Scrivi l\'IP del server DNS.');
       return {ip};
     },
+  });
+}
+
+// ---------- zone, record e ricorsione di un server DNS ----------
+async function zonaDns(d) {
+  const o = await opzioni('zona_dns', {server: d.nome});
+  apriOperazione({
+    operazione: 'zona_dns', titolo: `Aggiungi una zona a ${d.nome}`,
+    spiegazione: `Crea db.<zona> (SOA, NS dns.<zona>, A di dns.<zona> = ${o.ip || 'IP del server'}) e il blocco zone in named.conf. `
+      + `Zone di adesso: ${o.zone.map(z => `${z.zona} (${z.tipo})`).join(', ') || 'nessuna'}. La delega dal padre (es. sul root) va fatta lì.`,
+    fissi: {server: d.nome},
+    schema: [{nome: 'zona', etichetta: 'Zona', obbligatorio: true, segnaposto: 'es. com'},
+             {nome: 'nome', etichetta: 'Record A (facoltativo): nome', segnaposto: 'es. web'},
+             {nome: 'ip', etichetta: 'Record A: IP', segnaposto: 'es. 2.2.0.2'}],
+    valori: {},
+    prepara: v => {
+      const nome = String(v.nome || '').trim(), ip = String(v.ip || '').trim();
+      if (!!nome !== !!ip) throw new Error('Per il record A servono nome e IP (oppure lasciali vuoti tutti e due).');
+      return {zona: String(v.zona).trim(), ...(nome ? {record: {[nome]: ip}} : {})};
+    },
+  });
+}
+
+async function recordDns(d) {
+  const o = await opzioni('record_dns', {server: d.nome});
+  const master = o.zone.filter(z => z.tipo === 'master' && z.zona !== '.');
+  if (!master.length) throw new Error(`${d.nome} non è master di nessuna zona (tranne forse "."): prima "Aggiungi zona".`);
+  const elenco = master.map(z => `${z.zona}: ` + (z.record.filter(r => r[1] === 'A').map(r => `${r[0]} → ${r[2]}`).join(', ') || 'nessun A')).join(' · ');
+  apriOperazione({
+    operazione: 'record_dns', titolo: `Record A su ${d.nome}`,
+    spiegazione: `Adesso: ${elenco}. Se il nome ha già un A con un altro IP viene sostituito. Basta il nome corto (web diventa web.<zona>).`,
+    fissi: {server: d.nome},
+    schema: [{nome: 'zona', etichetta: 'Zona', tipo: 'scelta', obbligatorio: true, opzioni: master.map(z => z.zona)},
+             {nome: 'nome', etichetta: 'Nome', obbligatorio: true, segnaposto: 'es. web'},
+             {nome: 'ip', etichetta: 'IP', segnaposto: 'es. 2.2.0.2', aiuto: 'Vuoto se togli.'},
+             {nome: 'togli', etichetta: 'Togli i record A di questo nome', tipo: 'si_no'}],
+    valori: {zona: master[0].zona, togli: false},
+    prepara: v => {
+      if (!v.togli && !String(v.ip || '').trim()) throw new Error("Scrivi l'IP del record.");
+      return {zona: v.zona, host: String(v.nome).trim(), ...(v.togli ? {togli: true} : {ip: String(v.ip).trim()})};
+    },
+  });
+}
+
+async function ricorsioneDns(d) {
+  const o = await opzioni('ricorsione_dns', {server: d.nome});
+  apriOperazione({
+    operazione: 'ricorsione_dns', titolo: `Ricorsione e DNSSEC su ${d.nome}`,
+    spiegazione: `named.conf.options. Adesso: allow-recursion ${o.ricorsione ? o.ricorsione.join(', ') : 'non scritta'}, dnssec-validation ${o.dnssec || 'non scritta'}. `
+      + 'Un resolver locale (quello nei resolv.conf) deve fare ricorsione; nei lab di Kathará serve anche dnssec-validation no.',
+    fissi: {server: d.nome},
+    schema: [{nome: 'ricorsione', etichetta: 'Fa da resolver (allow-recursion)', tipo: 'si_no'},
+             {nome: 'reti', etichetta: 'Reti ammesse', segnaposto: 'any (tutte)', aiuto: 'Vuoto = any. Più reti separate da virgola, es. 10.0.0.0/24.'},
+             {nome: 'dnssec_no', etichetta: 'dnssec-validation no', tipo: 'si_no'}],
+    valori: {ricorsione: true, reti: o.ricorsione && !o.ricorsione.includes('any') ? o.ricorsione.join(', ') : '', dnssec_no: true},
+    prepara: v => ({ricorsione: !!v.ricorsione, reti: String(v.reti || '').trim(), dnssec_no: !!v.dnssec_no}),
   });
 }
 
@@ -485,6 +577,21 @@ async function delega(d) {
         prepara: x => ({ns: String(x.ns).trim().replace(/\.+$/, ''), ip: String(x.ip).trim()}),
       };
     },
+  });
+}
+
+// ---------- azzerare il routing ----------
+async function azzeraRouting() {
+  const o = await opzioni('reset_routing', {});
+  if (!o.router.length) throw new Error('Il lab non ha router.');
+  const nStat = Object.values(o.statiche).reduce((a, x) => a + x.length, 0);
+  apriOperazione({
+    operazione: 'reset_routing', titolo: 'Azzera il routing',
+    spiegazione: `Toglie da frr.conf di ${o.router.length} router network, neighbor, redistribute, policy e costi OSPF` + (nStat ? ` e ${nStat} rotte statiche dagli .startup` : '')
+      + `. Restano lab.conf, IP, loopback, demoni e tutti i pc, server WWW e DNS. L'anteprima mostra ogni riga; si annulla con "Annulla modifica".`,
+    schema: [{nome: 'router', etichetta: 'Router', tipo: 'scelta', opzioni: [['', 'tutti'], ...o.router.map(r => [r, r])]}],
+    valori: {router: ''},
+    prepara: v => (v.router ? {router: v.router} : {}),
   });
 }
 
@@ -541,7 +648,8 @@ function confAggiungi(tipo, lan) {
 
 S.htmlCasaModifica = () => `<div class="btns">${Object.entries(TIPI).map(([t, n]) =>
   `<button type="button" class="ghost small" data-gesto="aggiungi" data-tipo="${t}">+ ${esc(n[0].toUpperCase() + n.slice(1))}</button>`).join('')}</div>`
-  + htmlPulsantePercorso();
+  + htmlPulsantePercorso()
+  + `<div class="btns"><button type="button" class="ghost small danger" data-gesto="reset" title="Toglie network, neighbor, policy, costi e rotte statiche dai router; restano topologia, IP, demoni e pc/WWW/DNS">Azzera il routing</button></div>`;
 
 // ---------- smistamento dei gesti (disegno e pulsanti dei pannelli) ----------
 gesti.su = m => {
@@ -554,5 +662,6 @@ gesti.su = m => {
   else if (m.mod === 'lan') menuLan(m.lan);
   else if (m.mod === 'disp') azioneDispositivo(m.dev, m.azione);
   else if (m.mod === 'aggiungi') aggiungi(m.tipo, m.lan);
+  else if (m.mod === 'reset') azzeraRouting().catch(e => avviso(e.message));
 };
 gesti.punto = puntoPercorso;

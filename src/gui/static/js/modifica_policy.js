@@ -144,7 +144,7 @@ function formCpp(c, preset = null) {
   return apriOperazione({
     operazione: 'cpp', titolo: `Customer-Provider-Peer su ${c.router} verso ${c.nb.dispositivo || c.ip}`,
     spiegazione: 'La relazione vista da questo router. Provider o peer: accetta tutto e annuncia solo le reti scelte (le proprie e quelle dei clienti); customer: accetta e annuncia tutto.'
-      + (c.nb.relazione_da === 'qui' ? ` Attenzione: la relazione ${c.nb.relazione} è già scritta su ${c.router}, rifarla aggiunge di nuovo le righe.`
+      + (c.nb.relazione_da === 'qui' ? ` La relazione ${c.nb.relazione} è già scritta su ${c.router}: rifarla sostituisce le prefix-list di questo neighbor (non le raddoppia).`
         : c.nb.relazione ? ` Proposta: ${c.nb.relazione}, l'inverso di quella scritta su ${c.nb.dispositivo}.` : ''),
     schema: [{nome: 'relazione', etichetta: 'Relazione', tipo: 'scelta', obbligatorio: true, opzioni: Object.entries(REL)},
              ...(esterno ? [{nome: 'vicino', etichetta: 'Nome del vicino', obbligatorio: true, aiuto: 'Il vicino non è un router del lab: serve per i nomi delle prefix-list.'}] : [])],

@@ -314,8 +314,43 @@ def reti_coperte(stato, router, reti):
     )
 
 
-def calcola_network_bgp(stato, router, reti, togli_coperte=False):
-    """Aggiunge `reti` al blocco router bgp; con togli_coperte toglie le reti contenute negli aggregati."""
+def _togli_network_bgp(righe, reti):
+    """Righe senza le 'network' del blocco router bgp elencate in `reti` (già normalizzate)."""
+    out, in_bgp = [], False
+    for l in righe:
+        s = l.strip()
+        if s.startswith('router '):
+            in_bgp = s.startswith('router bgp')
+        elif l and not l[0].isspace():
+            in_bgp = False
+        elif in_bgp and s.startswith('network ') and len(s.split()) == 2 and _norm_net(s.split()[1]) in reti:
+            continue
+        out.append(l)
+    return out
+
+
+def _cambia_rete_nelle_liste(righe, vecchia, nuova):
+    """Righe con la rete cambiata dentro prefix-list e access-list; (righe, quante)."""
+    rx = re.compile(r'^(\s*(?:ip\s+|ipv6\s+)?(?:prefix-list|access-list)\s+\S+\s.*?\b(?:permit|deny)\s+)(\S+)(.*)$')
+    out, n = [], 0
+    for l in righe:
+        m = rx.match(l)
+        if m and _norm_net(m.group(2)) == vecchia:
+            l, n = f"{m.group(1)}{nuova}{m.group(3)}", n + 1
+        out.append(l)
+    return out, n
+
+
+def calcola_network_bgp(stato, router, reti, togli_coperte=False, azione='aggiungi', nuova_rete=None):
+    """Network del blocco router bgp. azione:
+    - 'aggiungi' (predefinita): aggiunge `reti`; con togli_coperte toglie quelle contenute negli aggregati;
+    - 'rimuovi': toglie `reti`;
+    - 'modifica': cambia la rete `reti[0]` in `nuova_rete`, e la cambia anche dentro prefix-list e
+      access-list dei router del lab se nessun altro router la annuncia più."""
+    if azione not in ('aggiungi', 'rimuovi', 'modifica'):
+        raise ErroreOperazione(f"Azione non prevista: {azione}")
+    if azione != 'aggiungi':
+        return _calcola_network_bgp_cambia(stato, router, reti, azione, nuova_rete)
     fpath = _frr(stato, router)
     presenti = _network_bgp(_righe_file(fpath))
     nuove = [r for r in reti if r not in presenti]
@@ -341,6 +376,65 @@ def calcola_network_bgp(stato, router, reti, togli_coperte=False):
                    vuoto='Tutte le reti indicate sono già annunciate.')
     piano['aggiunte'] = nuove
     return piano
+
+
+def _calcola_network_bgp_cambia(stato, router, reti, azione, nuova_rete):
+    try:
+        reti = [str(ipaddress.ip_network(str(r).strip(), strict=False)) for r in (reti or [])]
+        if azione == 'modifica':
+            nuova = str(ipaddress.ip_network(str(nuova_rete or '').strip(), strict=False))
+    except ValueError:
+        raise ErroreOperazione('Rete non valida: scrivila come 20.20.0.0/16.')
+    if not reti:
+        raise ErroreOperazione('Indica la rete.')
+    fpath = _frr(stato, router)
+    righe = _righe_file(fpath)
+    presenti = _network_bgp(righe)
+    mancanti = [r for r in reti if r not in presenti]
+    if mancanti:
+        raise ErroreOperazione(f"{router} non annuncia {', '.join(mancanti)} in BGP.")
+    if azione == 'rimuovi':
+        modifiche = {os.path.relpath(fpath, stato['percorso']): (righe, _togli_network_bgp(righe, set(reti)))}
+        return _piano_diretto(f"Togli da BGP su {router}: {', '.join(reti)}", modifiche)
+    vecchia = reti[0]
+    if len(reti) != 1:
+        raise ErroreOperazione('Si cambia una rete alla volta.')
+    if nuova == vecchia:
+        return _piano_diretto(f"Network BGP su {router}", {}, vuoto='È la stessa rete: nessuna modifica.')
+    if nuova in presenti:
+        raise ErroreOperazione(f"{router} annuncia già {nuova}.")
+    out, in_bgp = [], False
+    for l in righe:
+        s = l.strip()
+        if s.startswith('router '):
+            in_bgp = s.startswith('router bgp')
+        elif l and not l[0].isspace():
+            in_bgp = False
+        elif in_bgp and s.startswith('network ') and len(s.split()) == 2 and _norm_net(s.split()[1]) == vecchia:
+            l = l.replace(s.split()[1], nuova, 1)
+        out.append(l)
+    rel0 = os.path.relpath(fpath, stato['percorso'])
+    modifiche = {rel0: (righe, out)}
+    # la vecchia rete è annunciata da qualcun altro? allora le liste non si toccano
+    ancora = [n for n, d in stato['dispositivi'].items()
+              if n != router and d['frr'] and d['frr']['bgp'] and vecchia in _network_bgp(_righe_file(_frr(stato, n)))]
+    note = []
+    if ancora:
+        note.append(f"{vecchia} è annunciata anche da {', '.join(sorted(ancora))}: prefix-list e access-list restano come sono.")
+    else:
+        cambiate = []
+        for n, d in stato['dispositivi'].items():
+            if not (d['frr'] and d['frr']['bgp']):
+                continue
+            rel = os.path.relpath(_frr(stato, n), stato['percorso'])
+            base = modifiche[rel][1] if rel in modifiche else _righe_file(_frr(stato, n))
+            nuove, quante = _cambia_rete_nelle_liste(base, vecchia, nuova)
+            if quante:
+                modifiche[rel] = (modifiche[rel][0] if rel in modifiche else base, nuove)
+                cambiate.append(n)
+        if cambiate:
+            note.append(f"{vecchia} -> {nuova} cambiata anche in prefix-list e access-list di {', '.join(sorted(cambiate))}.")
+    return _piano_diretto(f"Network BGP su {router}: {vecchia} -> {nuova}", modifiche, note)
 
 
 # ----------------------------------------------------------------------------- 7. iBGP full-mesh
@@ -606,12 +700,21 @@ def opzioni_resolver(stato):
 
 
 def calcola_resolver(stato, dispositivo, ip):
-    """etc/resolv.conf del dispositivo con 'nameserver <ip>'."""
+    """etc/resolv.conf del dispositivo con 'nameserver <ip>'. Con ip vuoto toglie il resolver: il
+    file resta senza nameserver e viene eliminato."""
+    dest = os.path.join(stato['percorso'], dispositivo, 'etc', 'resolv.conf')
+    if ip is None or not str(ip).strip():
+        rel = os.path.join(dispositivo, 'etc', 'resolv.conf')
+        if not os.path.isfile(dest):
+            return _piano_diretto(f"Resolver di {dispositivo}", {}, vuoto=f"{dispositivo} non ha un resolver da togliere.")
+        righe = _righe_file(dest)
+        resto = [l for l in righe if not re.match(r'\s*nameserver\b', l)]
+        modifiche = {rel: (righe, resto if any(l.strip() for l in resto) else None)}
+        return _piano_diretto(f"Togli il resolver di {dispositivo}", modifiche)
     try:
         ipaddress.ip_address(ip)
     except ValueError:
         raise ErroreOperazione('IP non valido. Nessuna modifica effettuata.')
-    dest = os.path.join(stato['percorso'], dispositivo, 'etc', 'resolv.conf')
     with _in_memoria(stato) as (fs, out):
         _scrivi_testo(dest, f"nameserver {ip}\n")
         print(f"✅ Wrote {dest} with nameserver {ip}")
@@ -663,6 +766,167 @@ def calcola_delega_dns(stato, server, zona, ns, ip):
                   vuoto=gia_msg if gia else None)
 
 
+# ----------------------------------------------------------------------------- 9b. zone, record e ricorsione DNS
+#
+# Su un server DNS già creato: zona nuova (file db.<zona> come quelli del generatore e blocco in
+# named.conf), record A, ricorsione e DNSSEC in named.conf.options.
+
+def _dns(stato, server):
+    d = stato['dispositivi'].get(server)
+    if not d or not d.get('dns'):
+        raise ErroreOperazione(f"{server} non è un server DNS (manca etc/bind/named.conf).")
+    return d
+
+
+def _ip_server(stato, server):
+    from .templates import _RE_IP_ADD
+    for l in _righe_file(os.path.join(stato['percorso'], f"{server}.startup")):
+        m = _RE_IP_ADD.match(l)
+        if m and m.group(2) != 'lo':
+            return m.group(1).split('/')[0]
+    return None
+
+
+def _zona_norm(zona):
+    z = str(zona or '').strip().strip('.').lower()
+    if not z or not re.fullmatch(r'[a-z0-9-]+(\.[a-z0-9-]+)*', z):
+        raise ErroreOperazione("Nome di zona non valido (es. com oppure uniroma3.it).")
+    return z
+
+
+def _file_zona(stato, server, zona):
+    """Percorso relativo del file della zona master `zona` del server (da named.conf)."""
+    z = next((x for x in _dns(stato, server)['dns']['zone'] if x['zona'].strip('.').lower() == zona and x['tipo'] == 'master'), None)
+    if not z or not z['file']:
+        raise ErroreOperazione(f"{server} non è master della zona {zona}: aggiungila prima (Aggiungi zona).")
+    return z['file'].replace('/', os.sep)          # già relativo al lab
+
+
+def opzioni_dns(stato, server):
+    """Server DNS: IP, zone [{'zona', 'tipo', 'record': [(nome, tipo, valore)]}], ricorsione, DNSSEC."""
+    from .stato import record_dns
+    d = _dns(stato, server)
+    zone = []
+    for z in d['dns']['zone']:
+        rec = []
+        if z['tipo'] == 'master' and z['file']:
+            f = os.path.join(stato['percorso'], *z['file'].split('/'))
+            rec = record_dns('\n'.join(_righe_file(f)) if os.path.isfile(f) else None, z['zona'])
+        zone.append({'zona': z['zona'], 'tipo': z['tipo'], 'record': rec})
+    return {'ip': _ip_server(stato, server), 'zone': zone,
+            'ricorsione': d['dns'].get('allow_recursion'), 'dnssec': d['dns'].get('dnssec_validation')}
+
+
+def calcola_zona_dns(stato, server, zona, record=None):
+    """Zona master nuova sul server: db.<zona> (SOA, NS dns.<zona>, A di dns.<zona> col suo IP,
+    i record A dati {nome: ip}) e il blocco 'zone' in named.conf. La delega dal padre (root o altra
+    zona) resta da fare sul padre."""
+    import datetime
+    from .generators import _rec_dns
+    _dns(stato, server)
+    zona = _zona_norm(zona)
+    if any(z['zona'].strip('.').lower() == zona for z in _dns(stato, server)['dns']['zone']):
+        return _piano_diretto(f"Zona {zona} su {server}", {}, vuoto=f"{server} ha già la zona {zona}.")
+    ip = _ip_server(stato, server)
+    rev = '.'.join(zona.split('.')[::-1])
+    rel_db = os.path.join(server, 'etc', 'bind', f"db.{rev}")
+    if os.path.exists(os.path.join(stato['percorso'], rel_db)):
+        raise ErroreOperazione(f"{rel_db.replace(os.sep, '/')} esiste già: aggiungi la zona a mano (File a righe).")
+    serial = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d') + '01'
+    righe = ['$TTL 60000', f"@ IN SOA dns.{zona}. root.dns.{zona}. (", f"    {serial} ; serial", '    28800 ;  refresh',
+             '    14400 ; retry', '    3600000 ; expire', '    0 ; negative cache ttl', ')', '',
+             _rec_dns('@', 'NS', f'dns.{zona}.'), '']
+    if ip:
+        righe.append(_rec_dns(f'dns.{zona}', 'A', ip))
+    for nome, ipr in (record or {}).items():
+        righe.append(_rec_dns(_nome_nella_zona(nome, zona), 'A', _ip_valido(ipr)))
+    rel_nc = os.path.join(server, 'etc', 'bind', 'named.conf')
+    nc = _righe_file(os.path.join(stato['percorso'], rel_nc))
+    nuovo_nc = list(nc)
+    while nuovo_nc and not nuovo_nc[-1].strip():
+        nuovo_nc.pop()
+    nuovo_nc += ['', f'zone "{zona}" {{', '    type master;', f'    file "/etc/bind/db.{rev}";', '};']
+    note = [f"Ricorda la delega di {zona} sul server padre (sul root: Delega una zona, nameserver dns.{zona}, IP {ip or '?'})."]
+    return _piano_diretto(f"Zona {zona} su {server}", {rel_db: (None, righe), rel_nc: (nc, nuovo_nc)}, note)
+
+
+def _ip_valido(ip):
+    try:
+        return str(ipaddress.ip_address(str(ip).strip().split('/')[0]))
+    except ValueError:
+        raise ErroreOperazione(f"IP non valido: '{ip}'.")
+
+
+def _nome_nella_zona(nome, zona):
+    """'web' -> 'web.com'; 'web.com' e 'web.com.' restano; '@' resta."""
+    n = str(nome or '').strip().rstrip('.').lower()
+    if n in ('', '@'):
+        return '@'
+    if not re.fullmatch(r'[a-z0-9_-]+(\.[a-z0-9_-]+)*', n):
+        raise ErroreOperazione(f"Nome non valido: '{nome}' (es. web oppure web.{zona}).")
+    return n if n == zona or n.endswith('.' + zona) else f"{n}.{zona}"
+
+
+def calcola_record_dns(stato, server, zona, host, ip=None, togli=False):
+    """Record A nella zona master del server: aggiunge '<host> A <ip>' (se il nome ha già un A con un
+    altro IP lo sostituisce) o, con togli, toglie gli A del nome."""
+    from .generators import _rec_dns
+    zona = _zona_norm(zona)
+    rel = _file_zona(stato, server, zona)
+    nome = _nome_nella_zona(host, zona)
+    assoluto = '@' if nome == '@' else nome + '.'
+    righe = _righe_file(os.path.join(stato['percorso'], rel))
+
+    def e_suo(l):
+        p = l.split()
+        if len(p) < 3 or p[0].startswith(';'):
+            return False
+        n = p[0].lower()
+        n = n if n.endswith('.') or n == '@' else f"{n}.{zona}."
+        return n == assoluto and 'A' in p[1:3] + p[2:4]
+    if togli:
+        nuove = [l for l in righe if not e_suo(l)]
+        return _piano_diretto(f"Togli {nome} da {zona} su {server}", {rel: (righe, nuove)},
+                              vuoto=f"{nome} non ha record A nella zona {zona}.")
+    ip = _ip_valido(ip)
+    riga = _rec_dns(nome, 'A', ip)
+    if any(e_suo(l) and l.split()[-1] == ip for l in righe):
+        return _piano_diretto(f"{nome} in {zona}", {}, vuoto=f"{nome} A {ip} c'è già.")
+    nuove = [l for l in righe if not e_suo(l)]
+    while nuove and not nuove[-1].strip():
+        nuove.pop()
+    nuove.append(riga)
+    note = [f"{nome} aveva già un record A: sostituito."] if any(e_suo(l) for l in righe) else []
+    return _piano_diretto(f"{nome} A {ip} nella zona {zona} su {server}", {rel: (righe, nuove)}, note)
+
+
+def calcola_ricorsione_dns(stato, server, ricorsione=True, reti='', dnssec_no=False):
+    """named.conf.options: allow-recursion { reti; } (vuoto = any) o tolta; dnssec-validation no o tolta."""
+    _dns(stato, server)
+    rel = os.path.join(server, 'etc', 'bind', 'named.conf.options')
+    righe = _righe_file(os.path.join(stato['percorso'], rel))
+    if not righe:
+        righe = ['options {', '    directory "/var/cache/bind";', '};']
+    lista = [x for x in re.split(r'[\s,;]+', str(reti or '')) if x]
+    for x in lista:
+        if x != 'any':
+            try:
+                ipaddress.ip_network(x, strict=False)
+            except ValueError:
+                raise ErroreOperazione(f"Rete non valida: '{x}' (es. 10.0.0.0/24).")
+    nuove = [l for l in righe if not re.match(r'\s*(allow-recursion|dnssec-validation)\b', l)]
+    fine = max((k for k, l in enumerate(nuove) if l.strip().startswith('};')), default=None)
+    if fine is None:
+        raise ErroreOperazione(f"{rel.replace(os.sep, '/')}: non trovo la fine del blocco options.")
+    agg = []
+    if ricorsione:
+        agg.append('    allow-recursion { ' + '; '.join(lista or ['any']) + '; };')
+    if dnssec_no:
+        agg.append('    dnssec-validation no;')
+    nuove = nuove[:fine] + agg + nuove[fine:]
+    return _piano_diretto(f"Ricorsione e DNSSEC su {server}", {rel: (righe, nuove)}, vuoto='Già così: nessuna modifica.')
+
+
 # ----------------------------------------------------------------------------- 2. policy BGP
 
 def opzioni_policy(stato, router):
@@ -708,18 +972,33 @@ def opzioni_policy_bgp(stato, router):
         for it in d['interfacce']:
             if it['ip']:
                 ip_di.setdefault(n, []).append(it['ip'])
-    for ip, nb in neighbor.items():
-        rel = _relazione_scritta(bgp, ip)
-        nb['relazione_da'] = 'qui' if rel else None
-        altro = _bgp(stato, nb['dispositivo']) if nb['dispositivo'] else None
-        if rel is None and altro:
-            mio = next((i for i, x in altro['neighbor'].items() if x.get('dispositivo') == router
-                        or i in [a.split('/')[0] for a in ip_di.get(router, [])]), None)
-            r2 = _relazione_scritta(altro, mio) if mio else None
-            rel = _INVERSA[r2] if r2 else None
-            nb['relazione_da'] = 'vicino' if rel else None
-        nb['relazione'] = rel
+
+    def relazioni(r, vicini):
+        """Relazione di ogni neighbor di r: scritta su r o ricavata (rovesciata) dall'altro lato."""
+        b = _bgp(stato, r)
+        for ip, nb in vicini.items():
+            rel = _relazione_scritta(b, ip)
+            nb['relazione_da'] = 'qui' if rel else None
+            altro = _bgp(stato, nb['dispositivo']) if nb['dispositivo'] else None
+            if rel is None and altro:
+                mio = next((i for i, x in altro['neighbor'].items() if x.get('dispositivo') == r
+                            or i in [a.split('/')[0] for a in ip_di.get(r, [])]), None)
+                r2 = _relazione_scritta(altro, mio) if mio else None
+                rel = _INVERSA[r2] if r2 else None
+                nb['relazione_da'] = 'vicino' if rel else None
+            nb['relazione'] = rel
+        return vicini
+
+    relazioni(router, neighbor)
+    mio_as = stato['dispositivi'][router]['asn']
+    # clienti di tutto l'AS: anche quelli attaccati a un altro router dell'AS (es. kite: AS40 è
+    # cliente di as3r1, e as3r2 verso provider e peer deve annunciare anche le reti di AS40)
     clienti = {nb['dispositivo'] for nb in neighbor.values() if nb['relazione'] == 'customer' and nb['dispositivo']}
+    for n, d in stato['dispositivi'].items():
+        if n != router and d['asn'] == mio_as and _bgp(stato, n):
+            for nb in relazioni(n, opzioni_policy(stato, n)).values():
+                if nb['relazione'] == 'customer' and nb['dispositivo']:
+                    clienti.add(nb['dispositivo'])
 
     def con_chi(rete, di):
         """Router BGP di un altro AS (rispetto a `di`) con un indirizzo nella rete: è un link.
@@ -741,7 +1020,11 @@ def opzioni_policy_bgp(stato, router):
                      'proposta': tipo == 'propria' or any(n in clienti for n in con)})
     for cl in sorted(clienti):
         for x in (_bgp(stato, cl) or {'network': []})['network']:
-            if x['rete'] not in [r['rete'] for r in reti] and not con_chi(x['rete'], cl):
+            if x['rete'] in [r['rete'] for r in reti]:
+                continue
+            con = con_chi(x['rete'], cl)
+            # reti del cliente e i suoi link con questo AS; non i suoi link con altri AS (altri provider)
+            if not con or any(stato['dispositivi'][n]['asn'] == mio_as for n in con):
                 reti.append({'rete': x['rete'], 'tipo': 'cliente', 'con': [cl], 'proposta': True})
     reti_lab = []
     for n in sorted(stato['dispositivi']):
@@ -847,6 +1130,12 @@ def calcola_cpp(stato, router, vicino, ip, asn, relazione, reti_out=()):
             if not insert_lines_into_protocol_block(fpath, proto='bgp', asn=None, lines=[
                     f"neighbor {ip} remote-as {asn}", f"neighbor {ip} description {vicino}"]):
                 raise ErroreOperazione("❌ Errore nell'inserimento del neighbor.")
+        # idempotente: via i vecchi binding prefix-list in/out di questo neighbor (anche di un'altra
+        # relazione, es. provider -> peer) e le vecchie righe omonime; le liste che restano senza
+        # uso vengono tolte alla fine
+        originale = _righe_file(fpath)
+        _rimuovi_righe(fpath, lambda l: bool(re.match(rf'\s*neighbor\s+{re.escape(ip)}\s+prefix-list\s+\S+\s+(?:in|out)\b', l))
+                       or l.strip().startswith((f"ip prefix-list {pl_in} ", f"ip prefix-list {pl_out} ")))
         lines_to_append = [f"ip prefix-list {pl_in} permit any"]
         if relazione == 'customer':
             lines_to_append.append(f"ip prefix-list {pl_out} permit any")
@@ -857,6 +1146,9 @@ def calcola_cpp(stato, router, vicino, ip, asn, relazione, reti_out=()):
         neigh_lines = ["", f"neighbor {ip} prefix-list {pl_in} in", f"neighbor {ip} prefix-list {pl_out} out"]
         if insert_lines_into_protocol_block(fpath, proto='bgp', asn=None, lines=neigh_lines):
             _scrivi_testo(fpath, (_leggi_testo(fpath) or '') + '\n' + ''.join(l + '\n' for l in lines_to_append) + '\n')
+            from .pulizia import _togli_orfane
+            nuove, _ = _togli_orfane(_righe_file(fpath), originale)
+            _scrivi_righe(fpath, nuove)
             print(f"✅ Configurazione {relazione.upper()} applicata su {router} verso {vicino}.")
         else:
             print(f"❌ Errore applicando la configurazione neighbor su {router}.")
@@ -940,6 +1232,36 @@ def opzioni_ip_interfaccia(stato, dispositivo):
             for it in disp[dispositivo]['interfacce']}
 
 
+def _aggiungi_ip_interfaccia(stato, disp, dispositivo, dev, it, nuovo):
+    """L'interfaccia è in lab.conf ma lo startup non le dà un IP: aggiunge 'ip address add'."""
+    from .device_editor import _proprietari, _rete_lan
+    from .templates import _RE_IP_ADD
+    rete = _rete_lan(disp, it['lan'])
+    try:
+        if '/' not in nuovo:
+            if rete is None:
+                raise ErroreOperazione("Scrivi l'IP con la maschera: x.x.x.x/yy (es. 10.0.0.5/24).")
+            nuovo = f"{nuovo}/{rete.prefixlen}"
+        ni = ipaddress.ip_interface(nuovo)
+    except ValueError:
+        raise ErroreOperazione("Formato non valido: x.x.x.x/yy (es. 10.0.0.5/24).")
+    _controlla_ip(ni, _proprietari(disp), dentro=rete)
+    rel = f"{dispositivo}.startup"
+    righe = _righe_file(os.path.join(stato['percorso'], rel))
+    dopo = max((k for k, l in enumerate(righe) if _RE_IP_ADD.match(l)), default=None)
+    if dopo is None:      # nessun IP: prima delle rotte e dell'avvio di frr
+        dopo = next((k - 1 for k, l in enumerate(righe) if re.match(r'\s*(?:ip\s+route|route\s+add|systemctl)\b', l)), len(righe) - 1)
+    nuove = righe[:dopo + 1] + [f"ip address add {ni} dev {dev}"] + righe[dopo + 1:]
+    note = []
+    if d_tipo_router(disp, dispositivo):
+        note.append(f"La rete {ni.network} non è annunciata da nessun protocollo: se serve, aggiungila in BGP (Opzioni 6).")
+    return _piano_diretto(f"IP di {dispositivo} {dev}: {ni}", {rel: (righe, nuove)}, note)
+
+
+def d_tipo_router(disp, nome):
+    return disp[nome]['tipo'] == 'router'
+
+
 def calcola_ip_interfaccia(stato, dispositivo, dev, nuovo, solo_questo=False):
     """Nuovo IP di un'interfaccia, sostituito ovunque compare. Se esce dalla rete della LAN e la LAN
     ha altri dispositivi: con solo_questo=False si rinumera tutta la LAN (calcola_rinumera_lan)."""
@@ -947,7 +1269,7 @@ def calcola_ip_interfaccia(stato, dispositivo, dev, nuovo, solo_questo=False):
     disp = _dispositivi(stato)
     d, it = _interfaccia(disp, dispositivo, dev)
     if not it['ip']:
-        raise ErroreOperazione(f"{dev} non ha un IP nello startup: aggiungilo con la modifica a righe.")
+        return _aggiungi_ip_interfaccia(stato, disp, dispositivo, dev, it, str(nuovo))
     vecchio = ipaddress.ip_interface(it['ip'])
     nuovo = str(nuovo)
     try:
@@ -1014,8 +1336,11 @@ def calcola_rinumera_lan(stato, lan, nuova_rete, assegnati=None):
         f"Rete della LAN {lan}: {vecchia} -> {nuova_rete}")
 
 
-def calcola_sposta_interfaccia(stato, dispositivo, dev, nuova_lan, nuovo_ip=None):
-    """Sposta un'interfaccia su un'altra LAN (lab.conf); con nuovo_ip cambia anche l'indirizzo."""
+def calcola_sposta_interfaccia(stato, dispositivo, dev, nuova_lan, nuovo_ip=None, pulisci_riferimenti=True):
+    """Sposta un'interfaccia su un'altra LAN (lab.conf); con nuovo_ip cambia anche l'indirizzo. Con
+    pulisci_riferimenti toglie i neighbor BGP della vecchia LAN (da entrambe le parti) e le route-map e
+    liste rimaste senza uso; gateway, resolver e record A che usavano l'IP cambiato sono già
+    riscritti col nuovo IP dalla sostituzione."""
     from .device_editor import _membri_lan
     disp = _dispositivi(stato)
     d, it = _interfaccia(disp, dispositivo, dev)
@@ -1042,8 +1367,37 @@ def calcola_sposta_interfaccia(stato, dispositivo, dev, nuova_lan, nuovo_ip=None
         ip_map, iface_map = {str(v.ip): str(n_ip.ip)}, {str(v): str(n_ip)}
     note = [f"Nota: la LAN {it['lan']} resterà senza dispositivi."] if len(_membri_lan(disp, it['lan'])) == 1 else []
 
+    # le sessioni BGP sulla vecchia LAN non esistono più: neighbor tolti da entrambe le parti
+    extra = {lc: (vecchie, nuove)}
+    if it['ip'] and pulisci_riferimenti:
+        from .pulizia import pulisci
+        rete = ipaddress.ip_interface(it['ip']).network
+        mio_ip = it['ip'].split('/')[0]
+        lab = stato['percorso']
+        sulla_nuova = {n for n, _ in _membri_lan(disp, nuova_lan)}
+        vecchi = {n for n, _ in _membri_lan(disp, it['lan'])} - {dispositivo} - sulla_nuova
+        for n2, d2 in disp.items():
+            if not d2['frr'] or not (n2 == dispositivo or n2 in vecchi):
+                continue
+            r2 = os.path.join(n2, 'etc', 'frr', 'frr.conf')
+            vv = _righe_file(os.path.join(lab, r2))
+
+            def da_togliere(l, n2=n2):
+                m = re.match(r'\s*neighbor\s+(\S+)\s', l)
+                if not m:
+                    return False
+                if n2 == dispositivo:
+                    try:
+                        return ipaddress.ip_address(m.group(1)) in rete and m.group(1) != mio_ip
+                    except ValueError:
+                        return False
+                return m.group(1) == mio_ip
+            nn = [l for l in vv if not da_togliere(l)]
+            if nn != vv:
+                extra[r2] = (vv, nn)
+        note += pulisci(stato, extra)
     return _calcola_sostituzione(stato, ip_map, iface_map, {}, f"{dispositivo} {dev}: LAN {it['lan']} -> {nuova_lan}",
-                                 extra={lc: (vecchie, nuove)}, note=note)
+                                 extra=extra, note=note)
 
 
 def opzioni_gateway(stato, dispositivo):
@@ -1066,6 +1420,11 @@ def calcola_gateway(stato, dispositivo, gw, forza=False):
     d = disp[dispositivo]
     if d['tipo'] == 'router':
         raise ErroreOperazione("Il default gateway si cambia su pc, www e dns.")
+    if gw is None or not str(gw).strip():
+        rel = f"{dispositivo}.startup"
+        vecchie = _righe_file(os.path.join(stato['percorso'], rel))
+        return _piano_diretto(f"Togli il gateway di {dispositivo}", {rel: (vecchie, [l for l in vecchie if not _RE_GW.match(l)])},
+                              vuoto=f"{dispositivo} non ha un gateway da togliere.")
     try:
         gw = str(ipaddress.ip_address(str(gw).split('/')[0]))
     except ValueError:
@@ -1226,7 +1585,7 @@ def calcola_aggiungi_protocollo(stato, router, proto, reti=None, redistribute_bg
     return _piano_diretto(f"Aggiungi {proto.upper()} a {router}", modifiche)
 
 
-def calcola_togli_protocollo(stato, router, proto, anche_sui_vicini=True):
+def calcola_togli_protocollo(stato, router, proto, anche_sui_vicini=True, pulisci_riferimenti=True):
     """Toglie OSPF, RIP o BGP da un router; per BGP anche i neighbor che puntano a lui (se richiesto)."""
     from .device_editor import _ip_del_router
     from .file_utils import _fine_blocco, _set_demone
@@ -1255,7 +1614,11 @@ def calcola_togli_protocollo(stato, router, proto, anche_sui_vicini=True):
     if proto == 'bgp':
         if anche_sui_vicini:
             modifiche.update(neighbor_verso(stato, router))
-        note.append("Route-map e prefix-list del router restano: i controlli le segnaleranno se non sono più usate.")
+        if pulisci_riferimenti:
+            from .pulizia import pulisci
+            note += pulisci(stato, modifiche)
+        else:
+            note.append("Route-map e prefix-list del router restano: i controlli le segnaleranno se non sono più usate.")
     return _piano_diretto(f"Togli {proto.upper()} da {router}", modifiche, note)
 
 
@@ -1484,6 +1847,116 @@ def calcola_correggi_frr(stato, dispositivo, regola, riga, messaggio, correzione
                   fs, out, [f"Problema: {problema['messaggio']}"])
 
 
+def opzioni_correggi_frr_sicuri(stato, dispositivo):
+    """Correzioni 'sicure' di frr.conf del dispositivo che si applicano in blocco:
+    [{'riga', 'messaggio', 'etichetta'}]. Niente 'info' (bgp.missing_import_check) e niente proposte."""
+    from .frr_autofix import analizza_frr_avanzato
+    if dispositivo not in stato['dispositivi']:
+        raise ErroreOperazione(f"{dispositivo} non è un dispositivo del lab.")
+    f = _frr(stato, dispositivo)
+    if not os.path.isfile(f):
+        return []
+    out = []
+    for i in analizza_frr_avanzato(_leggi_testo(f) or '', lab_path=stato['percorso'], dev=dispositivo):
+        if i['gravita'] == 'info':
+            continue
+        fx = next((x for x in i.get('fixes') or []
+                   if x.get('confidenza') == 'sicuro' and x.get('tipo') in ('replace_line', 'insert_after', 'delete_line')), None)
+        if fx:
+            out.append({'riga': i['riga'], 'messaggio': i['messaggio'], 'etichetta': fx.get('etichetta') or 'Correggi'})
+    return out
+
+
+def calcola_correggi_frr_sicuri(stato, dispositivo):
+    """Applica in un solo piano tutte le correzioni sicure di frr.conf del dispositivo (sempre con
+    anteprima e Annulla, come le altre operazioni). Le proposte e le 'info' non si toccano."""
+    from .frr_autofix import analizza_frr_avanzato, applica_fix_sicuri_testo
+    sicuri = opzioni_correggi_frr_sicuri(stato, dispositivo)
+    rel = os.path.join(dispositivo, 'etc', 'frr', 'frr.conf')
+    f = os.path.join(stato['percorso'], rel)
+    prima = _leggi_testo(f) or ''
+    problemi = [i for i in analizza_frr_avanzato(prima, lab_path=stato['percorso'], dev=dispositivo) if i['gravita'] != 'info']
+    dopo = applica_fix_sicuri_testo(prima, problemi) if sicuri else prima
+    if dopo == prima:
+        return _piano_diretto(f"Fix sicuri di {dispositivo}", {}, vuoto=f"{dispositivo}: nessuna correzione sicura da applicare.")
+    note = [f"riga {s['riga']}: {s['etichetta']}" if s['riga'] else s['etichetta'] for s in sicuri]
+    return _piano_diretto(f"Applica i fix sicuri a {dispositivo}", {rel: (prima.split('\n')[:-1] if prima.endswith('\n') else prima.split('\n'),
+                                                                            dopo.split('\n')[:-1] if dopo.endswith('\n') else dopo.split('\n'))}, note)
+
+
+# ----------------------------------------------------------------------------- reset del routing
+
+_RE_TESTA_FRR = re.compile(r'(?:password|enable\s+password|log|hostname|service|line|debug)\b')
+_RE_BASE_BGP = re.compile(r'\s*no\s+bgp\s+(?:ebgp-requires-policy|network\s+import-check)\s*$')
+
+
+def _frr_azzerato(righe):
+    """frr.conf senza configurazione di routing: restano l'intestazione, i 'debug', i blocchi
+    router ospf / router rip vuoti e router bgp <asn> con le sole direttive 'no bgp ...' di base."""
+    segmenti, cur = [], None
+    for l in righe:
+        if l.strip() and not l[:1].isspace() and not l.strip().startswith('!'):
+            cur = [l, []]
+            segmenti.append(cur)
+        elif cur is not None:
+            cur[1].append(l)
+    testa, blocchi = [], []
+    for intest, corpo in segmenti:
+        s = intest.strip()
+        if _RE_TESTA_FRR.match(s):
+            testa.append(intest)
+        elif re.match(r'router\s+(?:ospf|rip)\b', s):
+            blocchi.append([intest])
+        elif re.match(r'router\s+bgp\b', s):
+            blocchi.append([intest, *[l for l in corpo if _RE_BASE_BGP.match(l)]])
+    # righe vuote dell'originale fra le righe di intestazione: una sola
+    out, prima_riga = [], None
+    for intest in testa:
+        if prima_riga is not None:
+            ia, ib = righe.index(prima_riga), righe.index(intest)
+            if any(not x.strip() for x in righe[ia + 1:ib]):
+                out.append('')
+        out.append(intest)
+        prima_riga = intest
+    for b in blocchi:
+        if out:
+            out.append('')
+        out += b
+    return out
+
+
+def opzioni_reset_routing(stato):
+    """Router con frr.conf e le rotte statiche dei loro startup: {'router': [..], 'statiche': {router: [righe]}}."""
+    router = sorted(n for n, d in stato['dispositivi'].items() if d['tipo'] == 'router' and os.path.isfile(_frr(stato, n)))
+    statiche = {}
+    for n in router:
+        righe = [l.strip() for l in _righe_file(os.path.join(stato['percorso'], f"{n}.startup")) if re.match(r'\s*ip\s+route\s+add\b', l)]
+        if righe:
+            statiche[n] = righe
+    return {'router': router, 'statiche': statiche}
+
+
+def calcola_reset_routing(stato, router=None):
+    """Azzera il routing di tutti i router (o solo di `router`): frr.conf ridotto a intestazione, debug e
+    blocchi router vuoti, rotte statiche tolte dagli .startup. Restano lab.conf, IP, loopback, i demoni
+    abilitati (daemons) e tutti i pc, server WWW e DNS."""
+    info = opzioni_reset_routing(stato)
+    nomi = [router] if router else info['router']
+    if router and router not in info['router']:
+        raise ErroreOperazione(f"{router} non è un router del lab.")
+    modifiche = {}
+    for n in nomi:
+        rel = os.path.join(n, 'etc', 'frr', 'frr.conf')
+        v = _righe_file(os.path.join(stato['percorso'], rel))
+        modifiche[rel] = (v, _frr_azzerato(v))
+        rs = f"{n}.startup"
+        v = _righe_file(os.path.join(stato['percorso'], rs))
+        modifiche[rs] = (v, [l for l in v if not re.match(r'\s*ip\s+route\s+add\b', l)])
+    note = ["I demoni (daemons), lab.conf, gli IP e le loopback restano; da rifare: network, neighbor, policy, costi, ridistribuzione."]
+    return _piano_diretto(f"Azzera il routing di {router or 'tutti i router'}", modifiche, note,
+                          vuoto='Il routing è già azzerato.')
+
+
 # ----------------------------------------------------------------------------- 13. aggiungi / togli un dispositivo
 
 def _modello_dello_stato(stato):
@@ -1664,10 +2137,13 @@ def _togli_righe_lab_conf(righe, nome):
     return out
 
 
-def calcola_togli_dispositivo(stato, nome, togli_neighbor=True):
+def calcola_togli_dispositivo(stato, nome, togli_neighbor=True, pulisci_riferimenti=True):
     """Toglie un dispositivo: righe di lab.conf, cartella e file '<nome>.*' e, se richiesto, i
-    neighbor degli altri router che puntano ai suoi IP. Gateway e resolver che lo usavano restano:
-    vengono segnalati."""
+    neighbor degli altri router che puntano ai suoi IP. Con pulisci_riferimenti toglie anche quello
+    che resterebbe orfano (gateway e rotte negli .startup, nameserver, record A, route-map e liste
+    non più usate); altrimenti gateway e resolver che lo usavano restano e vengono segnalati."""
+    from .device_editor import _ip_del_router
+    from .pulizia import pulisci
     info = opzioni_togli_dispositivo(stato, nome)
     lab = stato['percorso']
     modifiche = {}
@@ -1682,10 +2158,14 @@ def calcola_togli_dispositivo(stato, nome, togli_neighbor=True):
     if togli_neighbor:
         modifiche.update(neighbor_verso(stato, nome))
     note = []
-    if info['gateway_di']:
-        note.append(f"{', '.join(info['gateway_di'])} usava {nome} come gateway: cambialo (Modifica dispositivo).")
-    if info['resolver_di']:
-        note.append(f"{', '.join(info['resolver_di'])} usava {nome} come resolver: cambialo (Opzioni 5).")
+    if pulisci_riferimenti:
+        miei = _ip_del_router(_dispositivi(stato)[nome])
+        note += pulisci(stato, modifiche, miei)
+    else:
+        if info['gateway_di']:
+            note.append(f"{', '.join(info['gateway_di'])} usava {nome} come gateway: cambialo (Modifica dispositivo).")
+        if info['resolver_di']:
+            note.append(f"{', '.join(info['resolver_di'])} usava {nome} come resolver: cambialo (Opzioni 5).")
     return _piano_diretto(f"Togli {nome}", modifiche, note)
 
 
@@ -1737,10 +2217,12 @@ def calcola_aggiungi_interfaccia(stato, nome, lan, ip):
     return _piano_diretto(f"Aggiungi {dev} a {nome} (LAN {lan}, {nuovo})", modifiche, note)
 
 
-def calcola_togli_interfaccia(stato, nome, dev, togli_neighbor=True):
+def calcola_togli_interfaccia(stato, nome, dev, togli_neighbor=True, pulisci_riferimenti=True):
     """Toglie un'interfaccia: riga di lab.conf, IP nello startup, rotte e blocco 'interface' che la
     usano. Le interfacce dopo scalano di uno (eth2 -> eth1) in lab.conf, startup e frr.conf. Con
-    togli_neighbor tolge anche i neighbor degli altri router che puntavano al suo IP."""
+    togli_neighbor tolge anche i neighbor degli altri router che puntavano al suo IP; con
+    pulisci_riferimenti anche gateway, rotte, nameserver e record A che usavano quell'IP e le
+    route-map e liste rimaste senza uso."""
     disp = _dispositivi(stato)
     d, it = _interfaccia(disp, nome, dev)
     if len(d['interfacce']) <= 1:
@@ -1813,6 +2295,9 @@ def calcola_togli_interfaccia(stato, nome, dev, togli_neighbor=True):
             if nn != vv:
                 modifiche[r2] = (vv, nn)
     note = [f"Righe tolte perché usano {dev}: " + '; '.join(tolte)] if len(tolte) > 1 else []
+    if pulisci_riferimenti:
+        from .pulizia import pulisci
+        note += pulisci(stato, modifiche, [it['ip'].split('/')[0]] if it['ip'] else [])
     if coperta:
         note.append(f"In frr.conf di {nome} restano righe che comprendono {rete}: " + '; '.join(coperta)
                     + " (toglile se non servono più).")
@@ -1856,6 +2341,9 @@ OPERAZIONI = {
     'redistribuzione_route_map': (opzioni_redistribuzione, calcola_redistribuzione_route_map),
     'resolver': (opzioni_resolver, calcola_resolver),
     'delega_dns': (opzioni_delega_dns, calcola_delega_dns),
+    'zona_dns': (opzioni_dns, calcola_zona_dns),
+    'record_dns': (opzioni_dns, calcola_record_dns),
+    'ricorsione_dns': (opzioni_dns, calcola_ricorsione_dns),
     'policy': (opzioni_policy_bgp, calcola_policy),
     'cpp': (opzioni_policy_bgp, calcola_cpp),
     'ip_interfaccia': (opzioni_ip_interfaccia, calcola_ip_interfaccia),
@@ -1867,6 +2355,8 @@ OPERAZIONI = {
     'togli_protocollo': (opzioni_protocolli, calcola_togli_protocollo),
     'righe': (opzioni_righe, calcola_righe),
     'correggi_frr': (opzioni_correggi_frr, calcola_correggi_frr),
+    'correggi_frr_sicuri': (opzioni_correggi_frr_sicuri, calcola_correggi_frr_sicuri),
+    'reset_routing': (opzioni_reset_routing, calcola_reset_routing),
     'rinomina': (opzioni_loopback, calcola_rinomina),
     'aggiungi_dispositivo': (opzioni_aggiungi_dispositivo, calcola_aggiungi_dispositivo),
     'togli_dispositivo': (opzioni_togli_dispositivo, calcola_togli_dispositivo),

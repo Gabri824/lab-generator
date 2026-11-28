@@ -106,10 +106,20 @@ def aggiungi_network_bgp(base_path, routers):
     stato = leggi_stato(base_path)
     info = operazioni.opzioni_network_bgp(stato, target)[target]
     proposta = info['proposta']
-    reti = input_reti(
-        f"Reti da annunciare in BGP, separate da virgola (invio = {', '.join(proposta)}): ",
-        default=proposta
-    )
+    reti = None
+    while reti is None:
+        s = input(f"Reti da annunciare in BGP, separate da virgola (invio = {', '.join(proposta)}"
+                  + ("; T = togli una network, C = cambia una network" if info['presenti'] else '') + "): ").strip()
+        if s.lower() in ('t', 'c') and info['presenti']:
+            _cambia_network_bgp(base_path, stato, target, info['presenti'], togli=s.lower() == 't')
+            return
+        if not s:
+            reti = list(proposta)
+            continue
+        try:
+            reti = parse_reti(s)
+        except ValueError as e:
+            print(f"❌ Rete non valida: {e}")
     if not [r for r in reti if r not in info['presenti']]:
         print('Tutte le reti indicate sono già annunciate.')
         return
@@ -122,6 +132,103 @@ def aggiungi_network_bgp(base_path, routers):
         ).strip().lower()
         togli = ans.startswith('s')
     _esegui_piano(base_path, operazioni.calcola_network_bgp(stato, target, reti, togli_coperte=togli))
+
+
+def _cambia_network_bgp(base_path, stato, router, presenti, togli):
+    """Toglie o cambia una network già annunciata in BGP (la modifica passa anche in prefix-list e
+    access-list se nessun altro router la annuncia)."""
+    presenti = sorted(presenti)
+    print_menu(f"Network BGP annunciate da {router}:", presenti)
+    s = input(f"Quale {'togliere' if togli else 'cambiare'} (numero o rete, Invio = annulla): ").strip()
+    if not s:
+        print('Annullato.')
+        return
+    rete = presenti[int(s) - 1] if s.isdigit() and 1 <= int(s) <= len(presenti) else s
+    nuova = None
+    if not togli:
+        nuova = input(f"Nuova rete al posto di {rete} (Invio = annulla): ").strip()
+        if not nuova:
+            print('Annullato.')
+            return
+    try:
+        piano = operazioni.calcola_network_bgp(stato, router, [rete], azione='rimuovi' if togli else 'modifica', nuova_rete=nuova)
+    except operazioni.ErroreOperazione as e:
+        print(e)
+        return
+    _esegui_piano(base_path, piano)
+
+
+def menu_dns(base_path):
+    """Opzioni 9: delega sul root e, su un server DNS già creato, zona nuova, record A, ricorsione."""
+    while True:
+        print_menu('=== DNS ===', ['Delega una zona sul root (es. com -> dns.com)', 'Aggiungi una zona a un server DNS',
+                                   'Aggiungi, cambia o togli un record A', 'Ricorsione (resolver) e dnssec-validation no'],
+                   extra_options=[('0', 'Torna indietro')])
+        c = input('Seleziona (numero): ').strip()
+        if c == '0' or not c:
+            return
+        if c == '1':
+            aggiungi_delega_dns(base_path)
+        elif c in ('2', '3', '4'):
+            _dns_server(base_path, c)
+        else:
+            print('Scelta non valida.')
+
+
+def _dns_server(base_path, c):
+    stato = leggi_stato(base_path)
+    server = sorted(n for n, d in stato['dispositivi'].items() if d.get('dns'))
+    if not server:
+        print('Il lab non ha server DNS.')
+        return
+    print_menu('Server DNS:', server)
+    s = input('Seleziona (numero o nome, Invio = annulla): ').strip()
+    nome = server[int(s) - 1] if s.isdigit() and 1 <= int(s) <= len(server) else (s if s in server else None)
+    if not nome:
+        print('Annullato.')
+        return
+    info = operazioni.opzioni_dns(stato, nome)
+    print(f"{nome} ({info['ip'] or 'senza IP'}): zone " + (', '.join(f"{z['zona']} ({z['tipo']})" for z in info['zone']) or 'nessuna'))
+    try:
+        if c == '2':
+            zona = input('Zona da aggiungere (es. com; Invio = annulla): ').strip()
+            if not zona:
+                print('Annullato.')
+                return
+            rec = {}
+            while True:
+                h = input('Record A da mettere subito, nome (es. web; Invio = nessun altro): ').strip()
+                if not h:
+                    break
+                rec[h] = input(f'IP di {h}: ').strip()
+            piano = operazioni.calcola_zona_dns(stato, nome, zona, rec)
+        elif c == '3':
+            master = [z['zona'] for z in info['zone'] if z['tipo'] == 'master' and z['zona'] != '.']
+            if not master:
+                print(f"{nome} non è master di nessuna zona: prima aggiungila (voce 2).")
+                return
+            for z in info['zone']:
+                if z['zona'] in master:
+                    print(f"  {z['zona']}: " + (', '.join(f"{r[0]} -> {r[2]}" for r in z['record'] if r[1] == 'A') or 'nessun record A'))
+            zona = master[0] if len(master) == 1 else input(f"Zona ({', '.join(master)}): ").strip()
+            host = input('Nome (es. web; Invio = annulla): ').strip()
+            if not host:
+                print('Annullato.')
+                return
+            ip = input(f'IP di {host} (T = togli i suoi record A): ').strip()
+            piano = (operazioni.calcola_record_dns(stato, nome, zona, host, togli=True) if ip.lower() == 't'
+                     else operazioni.calcola_record_dns(stato, nome, zona, host, ip))
+        else:
+            print(f"Adesso: allow-recursion {', '.join(info['ricorsione']) if info['ricorsione'] else 'non scritta'}, "
+                  f"dnssec-validation {info['dnssec'] or 'non scritta'}.")
+            ric = _si('Fa da resolver (allow-recursion)? (S/n): ', True)
+            reti = input('Reti ammesse (es. 10.0.0.0/24; Invio = any): ').strip() if ric else ''
+            dn = _si('dnssec-validation no? (S/n): ', True)
+            piano = operazioni.calcola_ricorsione_dns(stato, nome, ric, reti, dn)
+    except operazioni.ErroreOperazione as e:
+        print(e)
+        return
+    _esegui_piano(base_path, piano)
 
 
 def aggiungi_delega_dns(base_path):
@@ -170,15 +277,19 @@ def aggiungi_ibgp_full_mesh(base_path, routers):
         return
     elenco = sorted(candidati, key=lambda a: int(a) if a.isdigit() else 0)
     print_menu('AS con più router BGP:', [f"AS{a}: {', '.join(candidati[a])}" for a in elenco])
-    sel = input("Seleziona l'AS (numero nella lista o numero AS, vuoto per annullare): ").strip()
+    sel = input("Seleziona l'AS (numero nella lista, oppure AS e il numero, es. AS20; vuoto per annullare): ").strip()
     if not sel:
         print('Operazione annullata.')
         return
-    if sel.isdigit() and 1 <= int(sel) <= len(elenco) and sel not in candidati:
+    # prima il numero della lista: con AS2 e AS20, "2" è la voce 2 (AS20), non l'AS 2 (per quello: AS2)
+    if sel.upper().startswith('AS') and sel[2:].strip().isdigit():
+        sel = sel[2:].strip()
+    elif sel.isdigit() and 1 <= int(sel) <= len(elenco):
         sel = elenco[int(sel) - 1]
     if sel not in candidati:
         print('Selezione non valida.')
         return
+    print(f"AS{sel}: {', '.join(candidati[sel])}")
     print("⚠️ Controlla il testo: alcuni esercizi vietano l'iBGP (es. butterfly).")
     _esegui_piano(base_path, operazioni.calcola_ibgp(stato, sel))
 
@@ -447,11 +558,14 @@ def assegna_resolv_conf(base_path):
         print_menu(
             'Dispositivi candidati come nameserver:',
             [f"{d} - {ip}" for (d, ip) in candidate_ns],
-            extra_options=[('M', 'Inserisci manualmente un IP')]
+            extra_options=[('M', 'Inserisci manualmente un IP'), ('N', 'Togli il resolver (nessun nameserver)')]
         )
-        selns = input('Seleziona il nameserver (numero) o M per manuale, INVIO per annullare: ').strip()
+        selns = input('Seleziona il nameserver (numero), M per manuale, N per toglierlo, INVIO per annullare: ').strip()
         if not selns:
             print('Operazione annullata.')
+            return
+        if selns.lower() == 'n':
+            _esegui_piano(base_path, operazioni.calcola_resolver(stato, target, ''))
             return
         if selns.lower() == 'm':
             ns_ip = _ip_manuale()
@@ -811,7 +925,13 @@ def _togli_dispositivo(base_path, routers):
     togli = True
     if info['neighbor']:
         togli = _si(f"Tolgo anche le righe 'neighbor' che puntano a {nome} su {', '.join(info['neighbor'])}? (S/n): ", True)
-    _esegui_piano(base_path, operazioni.calcola_togli_dispositivo(stato, nome, togli_neighbor=togli), routers)
+    pulisci = True
+    if info['gateway_di'] or info['resolver_di']:
+        chi = sorted(set(info['gateway_di']) | set(info['resolver_di']))
+        pulisci = _si(f"{', '.join(chi)} usa {nome} come gateway o resolver: tolgo anche quelle righe "
+                      f"(rotta di default, nameserver, record DNS)? (S/n): ", True)
+    _esegui_piano(base_path, operazioni.calcola_togli_dispositivo(
+        stato, nome, togli_neighbor=togli, pulisci_riferimenti=pulisci), routers)
 
 
 def menu_dispositivi(base_path, routers):
@@ -846,13 +966,14 @@ def menu_opzioni_laboratorio(base_path, routers):
             "Aggiungi network BGP (aggregato dell'AS, reti interne, 0.0.0.0/0)",
             'Aggiungi sessioni iBGP (full mesh tra i router BGP dello stesso AS)',
             "Riepilogo configurazione (per controllare il testo dell'esercizio)",
-            'Aggiungi delega DNS sul root (es. com -> dns.com)',
+            'DNS: delega sul root, zona nuova, record A, ricorsione e DNSSEC',
             'Costi OSPF predefiniti uguali su un AS (auto-cost reference-bandwidth 100)',
             'Modifica un dispositivo (IP, LAN, gateway, protocolli, AS, righe dei file)',
             'Default route (BGP verso un neighbor, RIP, OSPF)',
             'Aggiungi o togli un dispositivo',
             "Annulla l'ultima modifica o ripristina una copia di sicurezza",
-            'Diagnostica e correggi frr.conf (refusi, blocchi, riferimenti, demoni)'
+            'Diagnostica e correggi frr.conf (refusi, blocchi, riferimenti, demoni)',
+            'Azzera il routing (tiene topologia, IP, demoni, pc/WWW/DNS)'
         ]
         print_menu(
             f'=== Opzioni Laboratorio ({os.path.basename(os.path.normpath(base_path))}) ===',
@@ -879,7 +1000,7 @@ def menu_opzioni_laboratorio(base_path, routers):
             riepilogo_configurazione(base_path, routers)
             diagnostica_lab(base_path)
         elif choice == '9':
-            aggiungi_delega_dns(base_path)
+            menu_dns(base_path)
         elif choice == '10':
             imposta_auto_cost(base_path)
         elif choice == '11':
@@ -892,6 +1013,8 @@ def menu_opzioni_laboratorio(base_path, routers):
             menu_annulla(base_path)
         elif choice == '15':
             menu_diagnostica(base_path)
+        elif choice == '16':
+            azzera_routing(base_path)
         else:
             print('Scelta non valida, riprova.')
 
@@ -943,9 +1066,20 @@ def menu_diagnostica(base_path):
             _stampa_diagnosi(nome, problemi)
             if not problemi:
                 break
-            r = input("Correzione da applicare (es. 1a, Invio = nessuna): ").strip().lower()
+            sicuri = operazioni.opzioni_correggi_frr_sicuri(stato, nome)
+            r = input("Correzione da applicare (es. 1a"
+                      + (f", S = tutti i {len(sicuri)} fix sicuri di frr.conf" if sicuri else '')
+                      + ", Invio = nessuna): ").strip().lower()
             if not r:
                 break
+            if r == 's' and sicuri:
+                try:
+                    piano = operazioni.calcola_correggi_frr_sicuri(stato, nome)
+                except operazioni.ErroreOperazione as e:
+                    print(e)
+                    continue
+                _esegui_piano(base_path, piano)
+                continue
             if len(r) < 2 or not r[:-1].isdigit() or not 1 <= int(r[:-1]) <= len(problemi) \
                     or 'abcdefghij'.find(r[-1]) < 0 or 'abcdefghij'.find(r[-1]) >= len(problemi[int(r[:-1]) - 1]['correzioni']):
                 print('Scelta non valida (numero del problema + lettera della correzione).')
@@ -961,6 +1095,31 @@ def menu_diagnostica(base_path):
                 print(e)
                 continue
             _esegui_piano(base_path, piano)
+
+
+def azzera_routing(base_path):
+    """Opzioni 16: reset del routing di tutti i router o di uno (stessa operazione della GUI)."""
+    stato = leggi_stato(base_path)
+    info = operazioni.opzioni_reset_routing(stato)
+    if not info['router']:
+        print('Il lab non ha router.')
+        return
+    print("\nL'operazione toglie da frr.conf network, neighbor, redistribute, policy e costi, e le rotte statiche degli .startup dei router.")
+    print("Restano lab.conf, IP, loopback, demoni abilitati e tutti i pc, server WWW e DNS.")
+    print_menu('Su quale router?', ['Tutti i router'] + info['router'], extra_options=[('0', 'Torna indietro')])
+    s = input('Seleziona (numero): ').strip()
+    if s == '0' or not s:
+        return
+    if not s.isdigit() or not 1 <= int(s) <= len(info['router']) + 1:
+        print('Scelta non valida.')
+        return
+    r = None if s == '1' else info['router'][int(s) - 2]
+    try:
+        piano = operazioni.calcola_reset_routing(stato, r)
+    except operazioni.ErroreOperazione as e:
+        print(e)
+        return
+    _esegui_piano(base_path, piano)
 
 
 def menu_annulla(base_path):
