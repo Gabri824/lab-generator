@@ -25,7 +25,8 @@
 //   di mezzo tra i due;
 // - l'ordine dei collegamenti di un dispositivo dà eth0, eth1, ...;
 // - le zone contano per posizione: il centro di un router nel riquadro AS o nella zona RIP, il
-//   nodo della LAN (o il punto di mezzo del link) nella zona dell'area OSPF;
+//   nodo della LAN (o il punto di mezzo del link) nella zona dell'area OSPF; un link diretto tra
+//   router di AS diversi non entra in nessuna area (per l'OSPF tra AS diversi serve il nodo LAN);
 // - il riquadro AS dà l'AS ai suoi router; BGP va solo ai router di confine (collegati a un router
 //   fuori dal loro AS), a tutti se il riquadro ha bgp 'tutti', con l'eccezione per router (si/no);
 // - i nomi li dà l'editor quando si mette il dispositivo (r1, host1, ...) e non cambiano più da
@@ -172,8 +173,15 @@ export function converti(bozza) {
     const asn = as.length && zonaValida[as[0].id] ? String(as[0].valore).trim() : '';
     zone[d.id] = {as: asn, rip: rip.length > 0, bgpTutti: !!(as.length && as[0].bgp === 'tutti')};
   }
+  // link diretto tra router di AS diversi (eBGP): non entra nelle aree OSPF, ovunque cada il suo
+  // punto di mezzo; una LAN disegnata col suo nodo segue invece la posizione del nodo
+  const traAS = l => {
+    if (!l.punto) return false;
+    const as = perLan.get(l.id).map(c => (zone[c.dispositivo] || {}).as);
+    return as.length === 2 && !!as[0] && !!as[1] && as[0] !== as[1];
+  };
   for (const l of b.lan) {
-    const ar = zoneDi('ospf', posLan(l));
+    const ar = traAS(l) ? [] : zoneDi('ospf', posLan(l));
     ar.forEach(z => membri[z.id].push(l.id));
     if (ar.length > 1) segnala(l.id, 'zona', 'errore', `La LAN sta in due aree OSPF: lasciala in una sola.`);
     zone[l.id] = ar.length && zonaValida[ar[0].id] ? {valore: String(ar[0].valore).trim(), stub: !!ar[0].stub, zona: ar[0].id} : null;

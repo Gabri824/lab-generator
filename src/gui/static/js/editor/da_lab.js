@@ -137,6 +137,18 @@ export function bozzaDaModello(modello, posizioni, opz = {}) {
     }
   }
   const puntiLan = b.lan.map(l => Object.assign(puntoLan(l), {nome: l.nome}));
+  // OSPF su una LAN tra router di AS diversi: un link diretto resterebbe fuori dalle aree
+  // (bozza.js), quindi qui la LAN si disegna col suo nodo, nello stesso punto
+  const asDi = {};
+  for (const [as, ps] of Object.entries(perAs)) for (const p of ps) asDi[p.nome] = as;
+  for (const l of b.lan) {
+    if (!l.punto || area[l.nome] == null) continue;
+    const [a, c] = lans.get(l.nome).membri.map(n => asDi[n]);
+    if (a && c && a !== c) {
+      const {x, y} = puntiLan.find(p => p.nome === l.nome);
+      Object.assign(l, {punto: false, x: Math.round(x), y: Math.round(y)});
+    }
+  }
   const perArea = {};
   for (const [lan, a] of Object.entries(area)) (perArea[a] = perArea[a] || []).push(puntiLan.find(p => p.nome === lan));
   let iz = 0;

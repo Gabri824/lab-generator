@@ -408,7 +408,10 @@ D. MENU OPZIONI LABORATORIO
     Annulla le modifiche una alla volta, in ordine inverso (anche quelle
     fatte dalla GUI). Se un file e' cambiato dopo a mano non annulla e
     rimanda alle copie di sicurezza, che riportano tutto il lab a un
-    momento preciso.
+    momento preciso. La voce 3 ripete l'ultima modifica annullata
+    (finche' non se ne fa una nuova). Nella GUI: "Annulla modifica" e
+    "Ripeti modifica", oppure Ctrl+Z e Ctrl+Y (anche Ctrl+Maiusc+Z);
+    nell'editor del lab nuovo Ctrl+Z e Ctrl+Y valgono per il disegno.
 
  15) Diagnostica e correggi frr.conf
     Scegli un dispositivo: elenco numerato dei problemi (refusi nei

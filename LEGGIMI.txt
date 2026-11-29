@@ -16,8 +16,9 @@ COSA C'E' SULLA CHIAVETTA
 Stesso programma ovunque: menu nel terminale; con --gui (o voce 6 del
 menu) apre la GUI nel browser su http://127.0.0.1:8765
 Terminale e GUI fanno le stesse cose e scrivono gli stessi file: un lab
-fatto da una parte si modifica dall'altra. Ogni modifica si annulla
-(GUI: "Annulla modifica"; terminale: Opzioni 14).
+fatto da una parte si modifica dall'altra. Ogni modifica si annulla e si
+ripete (GUI: "Annulla modifica" / "Ripeti modifica" o Ctrl+Z / Ctrl+Y;
+terminale: Opzioni 14).
 
 COSA C'E' DI NUOVO NELLA GUI
   + Nuovo lab           disegna il lab; "Parti da un lab esistente" carica

@@ -389,3 +389,36 @@ test('completaIp: numero finale, ultime due parti, IP intero, maschera, senza su
   assert.equal(completaIp('7', ''), '7', 'senza subnet resta com\'è');
   assert.equal(completaIp('boh', '10.0.0.0/24'), 'boh');
 });
+
+test('area OSPF: un link diretto tra AS diversi resta fuori anche col punto di mezzo nel riquadro', () => {
+  const costruisciLab = (punto) => {
+    let ebgp;
+    const b = costruisci(({disp, lan, link, zona}) => {
+      // r10 è sotto il riquadro dell'area, ma il punto di mezzo del link verso r1 (0, -10) è dentro
+      const r10 = disp('router', 0, 140, {nome: 'r10'}), r1 = disp('router', 0, -160, {nome: 'r1'}), r2 = disp('router', 200, -160, {nome: 'r2'});
+      ebgp = lan('1.0.0.0/30', punto ? {punto: true} : {x: 0, y: -10}); link(r10, ebgp); link(r1, ebgp);
+      const interno = lan('20.0.0.0/30', {punto: true}); link(r1, interno); link(r2, interno);
+      zona('as', '10', -50, 80, 100, 120);
+      zona('as', '20', -100, -220, 400, 200);
+      zona('ospf', '0.0.0.0', -80, -200, 360, 220);
+    });
+    return converti(b).modello.routers;
+  };
+  const diretto = costruisciLab(true);
+  assert.deepEqual(diretto.r10.protocols, ['bgp'], 'il router dell\'altro AS non prende OSPF');
+  assert.deepEqual(diretto.r1.protocols, ['bgp', 'ospf'], 'r1 resta in OSPF per il link interno');
+  assert.deepEqual(diretto.r2.protocols, ['ospf']);
+  const conNodo = costruisciLab(false);
+  assert.deepEqual(conNodo.r10.protocols, ['bgp', 'ospf'], 'la LAN col suo nodo dentro il riquadro conta come prima');
+});
+
+test('area OSPF: un link diretto verso un router senza AS conta come prima', () => {
+  const b = costruisci(({disp, lan, link, zona}) => {
+    const a = disp('router', 0, 0, {nome: 'ra'}), c = disp('router', 300, 0, {nome: 'rc'});
+    const l = lan('10.0.0.0/30', {punto: true}); link(a, l); link(c, l);
+    zona('as', '10', -50, -50, 100, 100);
+    zona('ospf', '0.0.0.0', 100, -20, 100, 40);
+  });
+  const r = converti(b).modello.routers;
+  assert.ok(r.ra.protocols.includes('ospf') && r.rc.protocols.includes('ospf'));
+});

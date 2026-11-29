@@ -1184,6 +1184,8 @@ def dopo_scrittura(lab_path, piano=None, routers=None):
     if piano and piano.get('modifiche'):
         if piano.get('annulla'):
             storia.togli(lab_path, piano['annulla'])
+        elif piano.get('ripeti'):
+            storia.rimetti(lab_path, piano['ripeti'])
         else:
             storia.registra(lab_path, piano)
 
@@ -2328,6 +2330,23 @@ def calcola_annulla(stato):
     return piano
 
 
+def opzioni_ripeti(stato):
+    """Modifiche annullate che si possono ripetere, la prossima in alto: [{'id', 'ora', 'titolo', 'file'}]."""
+    from .storia import riassunto_annullate
+    return riassunto_annullate(stato['percorso'])
+
+
+def calcola_ripeti(stato):
+    """Piano che rifà l'ultima modifica annullata (core/storia.py)."""
+    from .storia import ErroreStoria, piano_ripeti
+    try:
+        piano = piano_ripeti(stato['percorso'])
+    except ErroreStoria as e:
+        raise ErroreOperazione(str(e))
+    piano.update(messaggi=[f"✅ {piano['titolo']}."], vuoto=None)
+    return piano
+
+
 OPERAZIONI = {
     'costo_ospf': (opzioni_costo_ospf, calcola_costo_ospf),
     'togli_costo_ospf': (opzioni_costo_ospf, calcola_togli_costo_ospf),
@@ -2363,4 +2382,5 @@ OPERAZIONI = {
     'aggiungi_interfaccia': (opzioni_ip_interfaccia, calcola_aggiungi_interfaccia),
     'togli_interfaccia': (opzioni_ip_interfaccia, calcola_togli_interfaccia),
     'annulla': (opzioni_annulla, calcola_annulla),
+    'ripeti': (opzioni_ripeti, calcola_ripeti),
 }

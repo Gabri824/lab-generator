@@ -24,3 +24,24 @@ test('router RIP sul confine con OSPF, AS con BGP, host con resolver suo', () =>
   assert.deepEqual(c.problemi.filter(p => p.gravita === 'errore'), []);
   assert.deepEqual(c.modello.hosts[0].nameserver, ['9.9.9.9']);
 });
+
+test('OSPF voluto su un link tra AS diversi: la LAN si disegna col nodo e non si perde', () => {
+  const router = (asn, ip, interna, reti) => ({protocols: ['bgp', 'ospf'], asn, ospf_area: '0.0.0.0', ospf_area_stub: false, igp_networks: reti,
+    interfaces: [{name: 'eth0', lan: 'A', ip}, {name: 'eth1', lan: interna.lan, ip: interna.ip}]});
+  const m = {resolver: null, wwws: [], hosts: [], routers: {
+    r1: router('10', '1.0.0.1/30', {lan: 'B', ip: '10.0.0.1/24'}, ['1.0.0.0/30', '10.0.0.0/24']),
+    r2: router('20', '1.0.0.2/30', {lan: 'C', ip: '20.0.0.1/24'}, ['1.0.0.0/30', '20.0.0.0/24']),
+  }};
+  const b = bozzaDaModello(m, {'d:r1': {x: 0, y: 0}, 'd:r2': {x: 400, y: 0}, 'l:B': {x: -120, y: 0}, 'l:C': {x: 520, y: 0}});
+  const a = b.lan.find(l => l.nome === 'A');
+  assert.equal(a.punto, false);
+  assert.deepEqual({x: a.x, y: a.y}, {x: 200, y: 0}, 'il nodo sta nel punto di mezzo');
+  const c = converti(b);
+  assert.deepEqual(differenzeModello(m, c.modello), []);
+  assert.deepEqual(c.modello.routers.r1.igp_networks, ['1.0.0.0/30', '10.0.0.0/24']);
+
+  // senza OSPF su quella LAN il collegamento resta un link diretto
+  m.routers.r1.igp_networks = ['10.0.0.0/24']; m.routers.r2.igp_networks = ['20.0.0.0/24'];
+  const senza = bozzaDaModello(m, {'d:r1': {x: 0, y: 0}, 'd:r2': {x: 400, y: 0}, 'l:B': {x: -120, y: 0}, 'l:C': {x: 520, y: 0}});
+  assert.equal(senza.lan.find(l => l.nome === 'A').punto, true);
+});

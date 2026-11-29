@@ -1123,11 +1123,12 @@ def azzera_routing(base_path):
 
 
 def menu_annulla(base_path):
-    """Annulla l'ultima modifica della storia (stessa operazione della GUI) o ripristina una copia."""
+    """Annulla l'ultima modifica della storia, ripete l'ultima annullata (stesse operazioni della GUI)
+    o ripristina una copia."""
     from .file_utils import ripristina_copia
-    from .operazioni import ErroreOperazione, calcola_annulla
+    from .operazioni import ErroreOperazione, calcola_annulla, calcola_ripeti
     from .stato import leggi_stato
-    from .storia import riassunto
+    from .storia import riassunto, riassunto_annullate
     ultime = riassunto(base_path)
     if ultime:
         print("\nUltime modifiche (la più recente in alto):")
@@ -1136,12 +1137,16 @@ def menu_annulla(base_path):
     else:
         print("\nNessuna modifica registrata per questo lab (la storia parte dalle modifiche fatte con le "
               "Opzioni o con la GUI).")
-    print_menu('Cosa vuoi fare?', ["Annulla l'ultima modifica", 'Ripristina il lab da una copia di sicurezza'],
+    sospese = riassunto_annullate(base_path)
+    if sospese:
+        print(f"Annullata e ripetibile: {sospese[0]['ora']}  {sospese[0]['titolo']}")
+    print_menu('Cosa vuoi fare?', ["Annulla l'ultima modifica", 'Ripristina il lab da una copia di sicurezza',
+                                   "Ripeti l'ultima modifica annullata"],
                extra_options=[('0', 'Torna indietro')])
     scelta = input('Seleziona (numero): ').strip()
-    if scelta == '1':
+    if scelta in ('1', '3'):
         try:
-            piano = calcola_annulla(leggi_stato(base_path))
+            piano = (calcola_annulla if scelta == '1' else calcola_ripeti)(leggi_stato(base_path))
         except ErroreOperazione as e:
             print(f"❌ {e}")
             return False

@@ -1,7 +1,8 @@
 // Modalità Modifica della Topologia (fase 5): ogni gesto apre un'operazione del motore (la stessa
 // calcola_X del terminale) con il modulo, l'anteprima delle righe e "Applica". Ogni modifica
-// applicata finisce nella storia del lab e si annulla con "Annulla modifica" (anche quelle fatte
-// dal terminale); per tornare indietro di molti passi ci sono le copie di sicurezza.
+// applicata finisce nella storia del lab e si annulla con "Annulla modifica" o Ctrl+Z (anche quelle
+// fatte dal terminale); una modifica annullata si rifà con "Ripeti modifica" o Ctrl+Y finché non se ne
+// fa una nuova. Per tornare indietro di molti passi ci sono le copie di sicurezza.
 import { $, azione, esc, mem, S } from './comune.js';
 import { htmlAnteprima, htmlConflitto } from './componenti/diff.js';
 import { creaPannello } from './componenti/proprieta.js';
@@ -15,9 +16,13 @@ let aiutoNormale = null;
 // ---------- storia e pulsante "Annulla modifica" ----------
 export async function aggiornaStoria() {
   try { S.storia = (await azione({azione: 'opzioni', operazione: 'annulla'})).opzioni || []; } catch (e) { S.storia = []; }
+  try { S.ripetibili = (await azione({azione: 'opzioni', operazione: 'ripeti'})).opzioni || []; } catch (e) { S.ripetibili = []; }
   const b = $('#bAnnulla'), u = S.storia[0];
   b.disabled = !u;
-  b.title = u ? `Annulla: ${u.titolo} (${u.ora})` : 'Nessuna modifica da annullare';
+  b.title = u ? `Annulla: ${u.titolo} (${u.ora}) · Ctrl+Z` : 'Nessuna modifica da annullare';
+  const r = $('#bRipeti'), p = S.ripetibili[0];
+  r.disabled = !p;
+  r.title = p ? `Ripeti: ${p.titolo} (${p.ora}) · Ctrl+Y` : 'Nessuna modifica da ripetere';
 }
 
 export function esciModifica() { S.modifica = false; S.op = null; S.esito = null; segnaPulsante(); }
@@ -30,12 +35,32 @@ function accendi(on) {
   S.modifica = on; S.op = null; S.esito = null; segnaPulsante(); ridisegna(); lato();
 }
 $('#bModifica').onclick = () => accendi(!S.modifica);
-$('#bAnnulla').onclick = () => {
+// auto (dai tasti Ctrl+Z / Ctrl+Y): dopo l'anteprima applica subito; si torna indietro con il tasto opposto
+function annulla(auto = false) {
   if (!S.storia || !S.storia.length) return;
   if (!S.modifica) { S.modifica = true; segnaPulsante(); ridisegna(); }
-  apriOperazione({operazione: 'annulla', titolo: 'Annulla l\'ultima modifica',
+  apriOperazione({operazione: 'annulla', titolo: 'Annulla l\'ultima modifica', auto,
     spiegazione: `Ultima modifica: ${S.storia[0].titolo} (${S.storia[0].ora}). I file tornano com'erano prima.`, subito: true});
-};
+}
+function ripeti(auto = false) {
+  if (!S.ripetibili || !S.ripetibili.length) return;
+  if (!S.modifica) { S.modifica = true; segnaPulsante(); ridisegna(); }
+  apriOperazione({operazione: 'ripeti', titolo: 'Ripeti la modifica annullata', auto,
+    spiegazione: `Modifica annullata: ${S.ripetibili[0].titolo} (${S.ripetibili[0].ora}). I file tornano come li aveva lasciati.`, subito: true});
+}
+$('#bAnnulla').onclick = () => annulla();
+$('#bRipeti').onclick = () => ripeti();
+// Ctrl+Z / Ctrl+Y (o Ctrl+Maiusc+Z) nella vista del lab, quando non si scrive in un campo (lì valgono
+// per il testo) e l'editor del lab nuovo è chiuso (lì hanno la loro storia)
+const inScrittura = el => el && (el.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(el.tagName));
+document.addEventListener('keydown', e => {
+  if (!(e.ctrlKey || e.metaKey) || e.altKey || inScrittura(e.target)) return;
+  const vista = $('#vista'), ed = document.querySelector('#editor');
+  if (!vista || vista.hidden || (ed && !ed.hidden) || document.querySelector('dialog[open]')) return;
+  const k = e.key.toLowerCase();
+  if (k === 'z' && !e.shiftKey) { e.preventDefault(); annulla(true); }
+  else if (k === 'y' || (k === 'z' && e.shiftKey)) { e.preventDefault(); ripeti(true); }
+});
 
 // ---------- operazione: modulo, anteprima, applica ----------
 // conf = {operazione, titolo, spiegazione, fissi: {parametri già scelti}, schema, valori,
@@ -100,9 +125,10 @@ async function anteprima() {
     ris.innerHTML = htmlAnteprima(op.ant) + (op.ant.vuoto ? '' :
       `<div class="btns"><button type="button" class="primario" data-mod-azione="applica">Applica</button></div>
        <p class="small muted">Prima di scrivere viene fatta una copia di sicurezza del lab; la modifica si potrà annullare.</p>`);
+    if (op.conf.auto && !op.ant.vuoto && S.op === op) applica(ris.querySelector('[data-mod-azione="applica"]'));
   } catch (e) {
     ris.innerHTML = `<div class="koline" role="alert">${esc(e.message)}</div>` +
-      (op.conf.operazione === 'annulla' ? '<div class="btns"><button type="button" data-mod-azione="copie">Copie di sicurezza</button></div>' : '');
+      (['annulla', 'ripeti'].includes(op.conf.operazione) ? '<div class="btns"><button type="button" data-mod-azione="copie">Copie di sicurezza</button></div>' : '');
   }
 }
 
@@ -119,7 +145,7 @@ async function applica(bottone) {
     }
     S.op = null; S.sel = null;        // l'esito si legge nel pannello della modalità Modifica
     S.esito = r.scritto ? {ok: true, titolo: r.titolo, file: r.file, copia: r.copia, messaggi: r.messaggi || [], operazione: op.conf.operazione, par: op.par,
-      nuovi: r.nuovi || [], risolti: r.risolti || [], annullato: op.conf.operazione === 'annulla'}
+      nuovi: r.nuovi || [], risolti: r.risolti || [], annullato: op.conf.operazione === 'annulla', ripetuto: op.conf.operazione === 'ripeti'}
       : {avviso: r.vuoto || 'Nessuna modifica.'};
     await aggiornaStoria();
     await apriLab(S.nome, true);     // ridisegna, rilegge i file e ripassa da lato()
@@ -139,12 +165,12 @@ function htmlEsito(x) {
   if (!x) return '';
   if (x.avviso) return `<div class="warnline" role="status">${esc(x.avviso)}</div>`;
   if (x.ripristino) return `<div class="okline" role="status">Lab ripristinato com'era il ${esc(x.quando)}. Lo stato di prima è salvato in <code>${esc(x.copia_di_prima)}</code>.</div>`;
-  return `<div class="esito-mod" role="status"><div class="okline">${esc(x.annullato ? 'Annullato' : 'Fatto')}: ${esc(x.titolo)}</div>
+  return `<div class="esito-mod" role="status"><div class="okline">${esc(x.annullato ? 'Annullato' : x.ripetuto ? 'Ripetuto' : 'Fatto')}: ${esc(x.titolo.replace(/^(Annulla|Ripeti): /, ''))}</div>
     <div class="small muted">File scritti: ${x.file.map(f => `<code>${esc(f)}</code>`).join(', ')}</div>
     ${x.messaggi.length ? `<div class="small">${x.messaggi.map(m => esc(m.replace(/^\s*(✅|❌|⚠️)\s*/u, ''))).join('<br>')}</div>` : ''}
     ${x.nuovi.length ? `<div class="warnline small">Avvisi nuovi: ${x.nuovi.map(esc).join('; ')}</div>` : ''}
     ${x.risolti.length ? `<div class="okline small">Avvisi risolti: ${x.risolti.map(esc).join('; ')}</div>` : ''}
-    ${x.annullato ? '' : htmlTestSuggerito(x)}</div>`;
+    ${x.annullato || x.ripetuto ? `<div class="small muted">${x.annullato ? 'Ctrl+Y la rifà' : 'Ctrl+Z la annulla di nuovo'}.</div>` : htmlTestSuggerito(x)}</div>`;
 }
 
 // ---------- test suggerito dopo la modifica (fase 6) ----------
@@ -176,13 +202,13 @@ function disegnaCasa(el) {
     ${htmlEsito(S.esito)}
     <p class="small muted">Clic sull'etichetta di un'<b>interfaccia</b> (IP, LAN, costo OSPF), su una <b>LAN</b> (subnet, collega, aggiungi),
       sulla scritta di un <b>AS</b> (aggregato, iBGP, auto-cost) o su un <b>dispositivo</b> (le sue azioni nel pannello).
-      Ogni modifica mostra prima le righe che cambiano; dopo "Applica" si può annullare.</p>
+      Ogni modifica mostra prima le righe che cambiano; dopo "Applica" si può annullare (Ctrl+Z) e ripetere (Ctrl+Y).</p>
     ${S.htmlCasaModifica ? S.htmlCasaModifica() : ''}
     ${htmlAutoCost()}
     <h4 class="ed-sotto">Ultime modifiche</h4>
     ${st.length ? `<ol class="storia-mod">${st.slice(0, 8).map(v => `<li><span class="small muted">${esc(v.ora.slice(11))}</span> ${esc(v.titolo)}</li>`).join('')}</ol>
-      <div class="btns"><button type="button" data-mod-azione="annulla">Annulla l'ultima</button></div>`
-      : '<div class="small muted">Nessuna modifica registrata per questo lab.</div>'}
+      <div class="btns"><button type="button" data-mod-azione="annulla">Annulla l'ultima</button>${(S.ripetibili || []).length ? '<button type="button" class="ghost" data-mod-azione="ripeti">Ripeti</button>' : ''}</div>`
+      : `<div class="small muted">Nessuna modifica registrata per questo lab.</div>${(S.ripetibili || []).length ? '<div class="btns"><button type="button" class="ghost" data-mod-azione="ripeti">Ripeti la modifica annullata</button></div>' : ''}`}
     <h4 class="ed-sotto">Copie di sicurezza</h4>
     <div id="modCopie"><button type="button" class="ghost small" data-mod-azione="copie">Mostra le copie</button></div>`;
 }
@@ -281,6 +307,7 @@ $('#side').addEventListener('click', e => {
   else if (az === 'salta' && S.op && S.op.conf && S.op.conf.salta) { const da = S.op; apriPasso(S.op.conf.salta()); S.op.da = da; }
   else if (az === 'applica') applica(a);
   else if (az === 'copie') mostraCopie();
-  else if (az === 'annulla') $('#bAnnulla').click();
+  else if (az === 'annulla') annulla();
+  else if (az === 'ripeti') ripeti();
   else if (az === 'prova') vaiAlTest(a.dataset.test);
 });

@@ -51,8 +51,8 @@ function inScrittura(el) {
 
 export function creaBarraStoria(el, storia, applica, attivo = () => true) {
   el.classList.add('storia');
-  el.innerHTML = `<button type="button" class="ghost small" data-storia="annulla" aria-keyshortcuts="Control+Z">Annulla</button>
-    <button type="button" class="ghost small" data-storia="ripeti" aria-keyshortcuts="Control+Y">Ripeti</button>`;
+  el.innerHTML = `<button type="button" class="ghost small" data-storia="annulla" aria-keyshortcuts="Control+Z" title="Annulla (Ctrl+Z)">Annulla</button>
+    <button type="button" class="ghost small" data-storia="ripeti" aria-keyshortcuts="Control+Y Control+Shift+Z" title="Ripeti (Ctrl+Y o Ctrl+Maiusc+Z)">Ripeti</button>`;
   const [bA, bR] = el.querySelectorAll('button');
   const aggiorna = () => { bA.disabled = !storia.puoAnnullare; bR.disabled = !storia.puoRipetere; };
   const fai = cosa => { const s = cosa === 'annulla' ? storia.annulla() : storia.ripeti(); if (s) applica(s); };

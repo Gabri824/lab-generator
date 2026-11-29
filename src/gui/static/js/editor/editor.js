@@ -488,7 +488,7 @@ function pannello() {
       h += campo('Area', `valore:${z.id}`, z.valore, 'es. 0.0.0.0 o 1.1.1.1');
       h += `<label class="scelta"><input type="checkbox" data-chiave="stub:${z.id}"${z.stub ? ' checked' : ''}> area stub</label>`;
     }
-    h += `<p class="small muted">${z.tipo === 'ospf' ? 'Contiene le LAN il cui nodo (o il punto di mezzo del link diretto) sta nel rettangolo.' : 'Contiene i router il cui centro sta nel rettangolo.'} Si ridimensiona dagli angoli.</p>`;
+    h += `<p class="small muted">${z.tipo === 'ospf' ? 'Contiene le LAN il cui nodo (o il punto di mezzo del link diretto) sta nel rettangolo. I link diretti tra router di AS diversi restano fuori.' : 'Contiene i router il cui centro sta nel rettangolo.'} Si ridimensiona dagli angoli.</p>`;
     h += `<h4 class="ed-sotto">${z.tipo === 'ospf' ? 'LAN' : 'Router'}</h4><ul class="ed-membri">${ms.map(id => `<li><button type="button" class="ghost small" data-vai="${esc(id)}">${esc(c.nomi[id] || 'LAN ' + c.nomiLan[id])}</button>${(c.abr || []).includes(id) ? ' <span class="badge">ABR</span>' : ''}</li>`).join('') || '<li class="muted small">nessuno</li>'}</ul>`;
     if (z.tipo === 'ospf') {
       const conf = b.dispositivi.filter(d => (c.abr || []).includes(d.id) && (c.interfacce[d.id] || []).some(id => { const col = b.collegamenti.find(x => x.id === id); return ms.includes(col.lan); }));
