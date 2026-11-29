@@ -963,8 +963,8 @@ def opzioni_policy_bgp(stato, router):
     se è ricavata, rovesciata, da quella scritta sull'altro), le reti
     annunciate nel lab (da scegliere per prefix-list, access-list e local-preference) e la proposta
     per le prefix-list in uscita verso provider e peer: come nelle soluzioni del corso
-    (pear-to-pear) le reti proprie, i link con i clienti e le reti dei clienti; non i link con
-    provider e peer."""
+    (pear-to-pear) le reti proprie, i link con i clienti e le reti dei clienti, anche di quelli
+    indiretti (clienti dei clienti); non i link con provider e peer."""
     neighbor = opzioni_policy(stato, router)
     bgp = _bgp(stato, router)
     ip_di = {}
@@ -991,14 +991,26 @@ def opzioni_policy_bgp(stato, router):
 
     relazioni(router, neighbor)
     mio_as = stato['dispositivi'][router]['asn']
-    # clienti di tutto l'AS: anche quelli attaccati a un altro router dell'AS (es. kite: AS40 è
-    # cliente di as3r1, e as3r2 verso provider e peer deve annunciare anche le reti di AS40)
-    clienti = {nb['dispositivo'] for nb in neighbor.values() if nb['relazione'] == 'customer' and nb['dispositivo']}
-    for n, d in stato['dispositivi'].items():
-        if n != router and d['asn'] == mio_as and _bgp(stato, n):
-            for nb in relazioni(n, opzioni_policy(stato, n)).values():
-                if nb['relazione'] == 'customer' and nb['dispositivo']:
-                    clienti.add(nb['dispositivo'])
+    # clienti di tutto l'AS, anche quelli attaccati a un altro router dell'AS (es. kite: AS40 è
+    # cliente di as3r1, e as3r2 verso provider e peer deve annunciare anche le reti di AS40), e i
+    # clienti dei clienti a ogni livello (pear-to-pear: AS100 è cliente di AS10, cliente di AS1, e
+    # r1 verso il peer AS2 deve annunciare anche le reti di AS100)
+    def clienti_dell_as(asn):
+        trovati = set()
+        for n, d in stato['dispositivi'].items():
+            if d['asn'] == asn and _bgp(stato, n):
+                vicini = neighbor if n == router else relazioni(n, opzioni_policy(stato, n))
+                trovati |= {nb['dispositivo'] for nb in vicini.values() if nb['relazione'] == 'customer' and nb['dispositivo']}
+        return trovati
+
+    clienti, as_visti, da_vedere = set(), {mio_as}, [mio_as]
+    while da_vedere:
+        for cl in clienti_dell_as(da_vedere.pop()) - clienti:
+            clienti.add(cl)
+            a = stato['dispositivi'][cl]['asn']
+            if a and a not in as_visti:
+                as_visti.add(a)
+                da_vedere.append(a)
 
     def con_chi(rete, di):
         """Router BGP di un altro AS (rispetto a `di`) con un indirizzo nella rete: è un link.
@@ -1023,8 +1035,9 @@ def opzioni_policy_bgp(stato, router):
             if x['rete'] in [r['rete'] for r in reti]:
                 continue
             con = con_chi(x['rete'], cl)
-            # reti del cliente e i suoi link con questo AS; non i suoi link con altri AS (altri provider)
-            if not con or any(stato['dispositivi'][n]['asn'] == mio_as for n in con):
+            # reti del cliente e i suoi link con questo AS o con i suoi clienti; non i suoi link con
+            # altri AS (altri provider, peer)
+            if not con or any(stato['dispositivi'][n]['asn'] in as_visti for n in con):
                 reti.append({'rete': x['rete'], 'tipo': 'cliente', 'con': [cl], 'proposta': True})
     reti_lab = []
     for n in sorted(stato['dispositivi']):
