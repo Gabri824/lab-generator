@@ -168,7 +168,7 @@ def azione(st, dati_rich):
                 rc = kathara.esegui_spiegato(clean, lav)[0]
                 if rc != 0:
                     return rc
-            return kathara.esegui_spiegato(start, lav)[0]
+            return kathara.esegui_spiegato(start, lav, stdin_testo='n\n' * 20)[0]
         testo = kathara.testo_comando(['kathara'] + start[1:])
         if accesi:
             testo = kathara.testo_comando(['kathara'] + clean[1:]) + ' && ' + testo

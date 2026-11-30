@@ -140,11 +140,27 @@ class Lavori:
                                   'comando': comando, 'esito': esito})
 
 
-def esegui(args, lav=None, timeout=600):
+def esegui(args, lav=None, timeout=600, stdin_testo=None):
     """Esegue un comando; se c'è un lavoro, l'output arriva alla pagina riga per riga.
     Ritorna (rc, testo)."""
-    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         stdin=subprocess.DEVNULL, env=_env())
+    p = subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.PIPE if stdin_testo is not None else subprocess.DEVNULL,
+        env=_env(),
+    )
+    if stdin_testo is not None:
+        try:
+            p.stdin.write(stdin_testo.encode('utf-8'))
+            p.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
     timer = threading.Timer(timeout, p.kill)
     timer.start()
     out = []
@@ -176,12 +192,15 @@ def suggerimento(testo):
     # non basta 'is not running': lo scrive anche vtysh ('ospfd is not running') a router acceso
     if 'MachineNotRunningError' in testo or re.search(r'Device \S+ is not running', testo):
         return "-> Il dispositivo non è avviato: avvia il lab (lstart) e riprova."
+    if 'Do you want to pull it?' in testo and 'EOFError' in testo:
+        return ("-> Kathará ha chiesto se scaricare un'immagine aggiornata da Docker Hub senza poter "
+                "leggere la risposta: esegui 'docker pull kathara/base' (o rispondi manualmente a 'kathara lstart').")
     return None
 
 
-def esegui_spiegato(args, lav, timeout=600):
+def esegui_spiegato(args, lav, timeout=600, stdin_testo=None):
     """Come esegui(), ma se il comando fallisce aggiunge la spiegazione dell'errore."""
-    rc, out = esegui(args, lav, timeout)
+    rc, out = esegui(args, lav, timeout, stdin_testo=stdin_testo)
     s = suggerimento(out) if rc != 0 else None
     if s:
         lav.scrivi('\n' + s)
