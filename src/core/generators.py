@@ -119,7 +119,9 @@ def crea_router_files(base_path, rname, data, interactive=True):
                     igp_nets,
                     area=data.get('ospf_area') or '0.0.0.0',
                     stub=bool(data.get('ospf_area_stub')),
-                    redistribute=ospf_redistribute
+                    redistribute=ospf_redistribute,
+                    aree=data.get('ospf_aree'),
+                    aree_stub=data.get('ospf_aree_stub')
                 )
             )
         if has_rip:
@@ -179,12 +181,17 @@ def crea_host_multi(base_path, hname, interfaces, gateway=None, gw_dev='eth0'):
         pass
 
 
+def pagina_www(name):
+    """index.html che il generatore scrive per il server web `name` (la rinomina la riconosce)."""
+    return f"<html><head><title>{name}</title></head><body><h1>Server {name}</h1></body></html>"
+
+
 def crea_www_file(base_path, name, ip_cidr, gateway_cidr, lan):
     www_dir = os.path.join(base_path, name, "var", "www", "html")
     os.makedirs(www_dir, exist_ok=True)
     index_path = os.path.join(www_dir, "index.html")
 
-    html_content = f"<html><head><title>{name}</title></head><body><h1>Server {name}</h1></body></html>"
+    html_content = pagina_www(name)
 
     with open(index_path, 'w', encoding='utf-8', newline='\n') as f:
         f.write(html_content)
@@ -275,6 +282,9 @@ def crea_dns_host(
         return f"{name_field}\t{cls}\t{rtype}\t{value}"
 
     host_ip = ip_cidr.split('/')[0] if ip_cidr else '127.0.0.1'
+    # root_type None / 'none': server autoritativo solo per le sue zone, senza zona "." (né db.root
+    # che punterebbe al server stesso)
+    senza_root = root_type is None or str(root_type).lower() == 'none'
     if root_type == 'master':
         ip_root = host_ip
     elif root_type == 'hint' and root_server_ip:
@@ -283,29 +293,31 @@ def crea_dns_host(
         ip_root = host_ip
 
     serial = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d') + '01'
-    db_root_lines = [
-        format_dns_record('@', 'NS', 'ROOT-SERVER.'),
-        format_dns_record('ROOT-SERVER.', 'A', ip_root),
-        '',
-    ]
-    if root_type == 'master':
-        db_root_lines = _soa_root(serial) + db_root_lines
-        for d in (delegations or []):
-            db_root_lines += _righe_delega(d.get('zone'), d.get('ns'), d.get('ip'))
-        db_root_lines.append('')
-    with open(os.path.join(bind_dir, 'db.root'), 'w', encoding='utf-8', newline='\n') as f:
-        f.write('\n'.join(db_root_lines))
+    if not senza_root:
+        db_root_lines = [
+            format_dns_record('@', 'NS', 'ROOT-SERVER.'),
+            format_dns_record('ROOT-SERVER.', 'A', ip_root),
+            '',
+        ]
+        if root_type == 'master':
+            db_root_lines = _soa_root(serial) + db_root_lines
+            for d in (delegations or []):
+                db_root_lines += _righe_delega(d.get('zone'), d.get('ns'), d.get('ip'))
+            db_root_lines.append('')
+        with open(os.path.join(bind_dir, 'db.root'), 'w', encoding='utf-8', newline='\n') as f:
+            f.write('\n'.join(db_root_lines))
 
     named_lines = [
         'include "/etc/bind/named.conf.options";',
         '',
     ]
-    zone_type = 'hint' if root_type != 'master' else 'master'
-    named_lines.append('zone "." {')
-    named_lines.append(f'    type {zone_type};')
-    named_lines.append('    file "/etc/bind/db.root";')
-    named_lines.append('};')
-    named_lines.append('')
+    if not senza_root:
+        zone_type = 'hint' if root_type != 'master' else 'master'
+        named_lines.append('zone "." {')
+        named_lines.append(f'    type {zone_type};')
+        named_lines.append('    file "/etc/bind/db.root";')
+        named_lines.append('};')
+        named_lines.append('')
 
     if zones:
         for zname in zones.keys():
@@ -342,6 +354,12 @@ def crea_dns_host(
                 format_dns_record('@', 'NS', f'dns.{zname}.'),
                 '',
             ]
+            # il nameserver della zona (dns.<zona>) sta dentro la zona: senza il suo record A BIND non
+            # carica la zona ("NS has no address records"); se non è fra i record, è questo server
+            nomi_a = {str(h).rstrip('.').lower() for h, v in (records or {}).items()
+                      if isinstance(v, str) or (isinstance(v, dict) and str(v.get('type', 'A')).upper() == 'A')}
+            if not ({'dns', f"dns.{zname}".lower()} & nomi_a):
+                zone_lines.append(format_dns_record(f"dns.{zname}", 'A', host_ip))
             if isinstance(records, dict):
                 for h, ipval in records.items():
                     if isinstance(ipval, str):

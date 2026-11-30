@@ -17,10 +17,11 @@ import shlex
 import shutil
 import subprocess
 import sys
-import tarfile
 import threading
 import time
-import zipfile
+
+from core import web
+from core.frr_autofix import suggerisci_per_riga_vtysh
 
 from . import dati
 
@@ -42,6 +43,8 @@ COMANDI = {
     'traceroute': ('traceroute {ip}', ['traceroute', '-n', '-w', '1', '-q', '1', '-m', '20', '{ip}']),
     'bgp_ricevute': ('rotte accettate da {ip}', ['vtysh', '-c', 'show ip bgp neighbors {ip} routes']),
     'bgp_annunciate': ('rotte annunciate a {ip}', ['vtysh', '-c', 'show ip bgp neighbors {ip} advertised-routes']),
+    'apache_stato': ('stato apache2', ['systemctl', 'is-active', 'apache2']),
+    'apache_avvia': ('avvia apache2', ['systemctl', 'start', 'apache2']),
 }
 
 
@@ -137,11 +140,27 @@ class Lavori:
                                   'comando': comando, 'esito': esito})
 
 
-def esegui(args, lav=None, timeout=600):
+def esegui(args, lav=None, timeout=600, stdin_testo=None):
     """Esegue un comando; se c'è un lavoro, l'output arriva alla pagina riga per riga.
     Ritorna (rc, testo)."""
-    p = subprocess.Popen(args, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                         stdin=subprocess.DEVNULL, env=_env())
+    p = subprocess.Popen(
+        args,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        stdin=subprocess.PIPE if stdin_testo is not None else subprocess.DEVNULL,
+        env=_env(),
+    )
+    if stdin_testo is not None:
+        try:
+            p.stdin.write(stdin_testo.encode('utf-8'))
+            p.stdin.flush()
+        except OSError:
+            pass
+        finally:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
     timer = threading.Timer(timeout, p.kill)
     timer.start()
     out = []
@@ -154,6 +173,7 @@ def esegui(args, lav=None, timeout=600):
         p.wait()
     finally:
         timer.cancel()
+        p.stdout.close()
     return p.returncode, _pulisci(''.join(out))
 
 
@@ -172,12 +192,15 @@ def suggerimento(testo):
     # non basta 'is not running': lo scrive anche vtysh ('ospfd is not running') a router acceso
     if 'MachineNotRunningError' in testo or re.search(r'Device \S+ is not running', testo):
         return "-> Il dispositivo non è avviato: avvia il lab (lstart) e riprova."
+    if 'Do you want to pull it?' in testo and 'EOFError' in testo:
+        return ("-> Kathará ha chiesto se scaricare un'immagine aggiornata da Docker Hub senza poter "
+                "leggere la risposta: esegui 'docker pull kathara/base' (o rispondi manualmente a 'kathara lstart').")
     return None
 
 
-def esegui_spiegato(args, lav, timeout=600):
+def esegui_spiegato(args, lav, timeout=600, stdin_testo=None):
     """Come esegui(), ma se il comando fallisce aggiunge la spiegazione dell'errore."""
-    rc, out = esegui(args, lav, timeout)
+    rc, out = esegui(args, lav, timeout, stdin_testo=stdin_testo)
     s = suggerimento(out) if rc != 0 else None
     if s:
         lav.scrivi('\n' + s)
@@ -584,8 +607,39 @@ def percorso(kathara, lab_path, lab, src, ip, lav):
         hop.append({'n': int(m.group(1)), 'ip': h_ip, 'dev': dev, 'lan': lan})
     arrivato = bool(hop) and hop[-1]['ip'] == ip
     lav.risultato = {'sorgente': src, 'destinazione': ip, 'dev_destinazione': owner.get(ip),
-                     'hop': hop, 'arrivato': arrivato}
+                     'hop': hop, 'arrivato': arrivato, 'costi_ospf': costi_ospf(kathara, lab_path, disp, src, hop)}
     return rc
+
+
+def _costi_interfacce(testo):
+    """{interfaccia: costo} da 'show ip ospf interface json' (FRR: {'interfaces': {...}} o {...})."""
+    j = _json_o_none(testo) or {}
+    tutte = j.get('interfaces', j) if isinstance(j, dict) else {}
+    return {n: v.get('cost') for n, v in tutte.items() if isinstance(v, dict) and v.get('cost') is not None}
+
+
+def costi_ospf(kathara, lab_path, disp, src, hop):
+    """Costo OSPF dell'interfaccia da cui ogni router OSPF del percorso fa uscire i pacchetti (fase
+    6): [{dev, iface, lan, costo}]. Serve a capire perché OSPF ha scelto una strada."""
+    passi, prec = [], src
+    for h in hop:
+        if prec in disp and h.get('lan'):
+            it = next((i for i in disp[prec]['interfacce'] if i['lan'] == h['lan']), None)
+            if it and 'ospfd' in disp[prec]['demoni']:
+                passi.append({'dev': prec, 'iface': it['dev'], 'lan': h['lan']})
+        if h.get('dev'):
+            prec = h['dev']
+    routers = sorted({x['dev'] for x in passi})
+    if not routers:
+        return []
+
+    def leggi(r):
+        _, out = esegui(kexec(kathara, lab_path, r, ['vtysh', '-c', 'show ip ospf interface json']), timeout=60)
+        return _costi_interfacce(out)
+    costi = _parallelo(leggi, routers)
+    for x in passi:
+        x['costo'] = costi.get(x['dev'], {}).get(x['iface'])
+    return passi
 
 
 def ping(kathara, lab_path, lab, src, ip, origine, lav):
@@ -639,6 +693,39 @@ def ping(kathara, lab_path, lab, src, ip, origine, lav):
     return 0 if m else rc
 
 
+def _percorsi_bgp(bgp, owner):
+    """Percorsi di 'show ip bgp <rete> json': da chi, AS path, local-pref, MED, scelto o no."""
+    percorsi = []
+    for p in bgp.get('paths', []):
+        peer = p.get('peer') or {}
+        nh = (p.get('nexthops') or [{}])[0].get('ip')
+        da = peer.get('peerId') or nh
+        percorsi.append({'da': da, 'chi': owner.get(da or '') or peer.get('hostname') or '?',
+                         'tipo': {'external': 'eBGP', 'internal': 'iBGP'}.get(peer.get('type'), peer.get('type') or ''),
+                         'aspath': (p.get('aspath') or {}).get('string', ''), 'locpref': p.get('locPrf'),
+                         'med': p.get('metric'), 'weight': p.get('weight'), 'origine': p.get('origin'),
+                         'nexthop': nh, 'valido': p.get('valid', False),
+                         'best': bool((p.get('bestpath') or {}).get('overall')),
+                         'motivo': (p.get('bestpath') or {}).get('selectionReason', '')})
+    return percorsi
+
+
+def tabelle_bgp(kathara, lab_path, lab, routers, rete, lav):
+    """{router: percorsi BGP per `rete`} letti dal lab acceso (fase 5.5b, percorso voluto)."""
+    owner = dati.indirizzi({d['nome']: d for d in lab['dispositivi']})
+
+    def leggi(r):
+        _, out = esegui(kexec(kathara, lab_path, r, ['vtysh', '-c', f'show ip bgp {rete} json']), timeout=60)
+        return r, _percorsi_bgp(_json_o_none(out) or {}, owner)
+    out = {}
+    for r, percorsi in _parallelo(leggi, routers).values():
+        best = next((p for p in percorsi if p['best']), None)
+        lav.scrivi(f"{r}: " + (f"AS path {best['aspath'] or '-'} via {best['nexthop'] or best['da']} "
+                               f"(local-pref {best['locpref']}, MED {best['med']})" if best else f"nessuna rotta BGP per {rete}"))
+        out[r] = percorsi
+    return out
+
+
 def rotta(kathara, lab_path, lab, dev, rete, lav):
     """Come un router raggiunge una rete (o un IP): rotta scelta con il next-hop e tutti
     i percorsi BGP ricevuti con local-pref, MED, AS-path e il motivo della scelta."""
@@ -669,18 +756,7 @@ def rotta(kathara, lab_path, lab, dev, rete, lav):
             instradamento = {'prefisso': prefisso, 'protocollo': v.get('protocol'),
                              'distanza': v.get('distance'), 'metrica': v.get('metric'), 'hop': hops}
     bgp = _json_o_none(parte_bgp) or {}
-    percorsi = []
-    for p in bgp.get('paths', []):
-        peer = p.get('peer') or {}
-        nh = (p.get('nexthops') or [{}])[0].get('ip')
-        da = peer.get('peerId') or nh
-        percorsi.append({'da': da, 'chi': owner.get(da or '') or peer.get('hostname') or '?',
-                         'tipo': {'external': 'eBGP', 'internal': 'iBGP'}.get(peer.get('type'), peer.get('type') or ''),
-                         'aspath': (p.get('aspath') or {}).get('string', ''), 'locpref': p.get('locPrf'),
-                         'med': p.get('metric'), 'weight': p.get('weight'), 'origine': p.get('origin'),
-                         'nexthop': nh, 'valido': p.get('valid', False),
-                         'best': bool((p.get('bestpath') or {}).get('overall')),
-                         'motivo': (p.get('bestpath') or {}).get('selectionReason', '')})
+    percorsi = _percorsi_bgp(bgp, owner)
     lav.risultato = {'dev': dev, 'rete': rete, 'prefisso_bgp': bgp.get('prefix'),
                      'instradamento': instradamento, 'bgp': percorsi,
                      'neighbor': [n['ip'] for n in (disp[dev]['riepilogo'] or {}).get('neighbor', [])]}
@@ -816,10 +892,16 @@ def sintassi_frr(kathara, lab_path, lab, lav):
         if '@@RC=' not in out:
             return {'errore': out.strip()[-300:]}
         righe = []
+        with open(os.path.join(lab_path, r, 'etc', 'frr', 'frr.conf'), encoding='utf-8', errors='replace') as f:
+            testo_frr = f.read()
         for m in re.finditer(r'^line (\d+): % ([^\[:\n]+)(?:\[\d+\])?:\s*(.*)$', out, re.M):
             tipo = m.group(2).strip()
-            righe.append({'riga': int(m.group(1)), 'testo': ' '.join(m.group(3).split()), 'gravita': 'errore',
-                          'messaggio': TRADUZIONI_VTYSH.get(tipo, tipo)})
+            voce = {'riga': int(m.group(1)), 'testo': ' '.join(m.group(3).split()), 'gravita': 'errore',
+                    'messaggio': TRADUZIONI_VTYSH.get(tipo, tipo)}
+            suggerimento = suggerisci_per_riga_vtysh(testo_frr, voce['riga'], voce['testo'], lab_path=lab_path, dev=r)
+            if suggerimento:
+                voce['suggerimento'] = suggerimento
+            righe.append(voce)
         return {'righe': righe}
 
     lav.scrivi(f"Controllo della sintassi di frr.conf su {len(router)} router (vtysh --dryrun)...")
@@ -831,6 +913,8 @@ def sintassi_frr(kathara, lab_path, lab, lav):
             lav.scrivi(f"  {r}: non controllato ({x['errore'][-120:]})")
         for e in x.get('righe', []):
             lav.scrivi(f"  {r} riga {e['riga']}: {e['testo']}  ->  {e['messaggio']}")
+            if e.get('suggerimento'):
+                lav.scrivi(f"      suggerimento: {e['suggerimento']}")
     lav.scrivi(f"Fatto: {n} righe che FRR scarterebbe." if n else "✔ Nessuna riga scartata da FRR.")
     return 0
 
@@ -925,6 +1009,60 @@ def file_modificati(base, lab):
 # -------------------------
 # Terminale e archivio
 # -------------------------
+# come ogni terminale vuole il comando da eseguire (nome del programma -> opzioni prima del comando)
+OPZIONI_TERMINALE = {
+    'foot': [], 'xdg-terminal-exec': [], 'kitty': [], 'alacritty': ['-e'], 'ghostty': ['-e'],
+    'wezterm': ['start', '--'], 'gnome-terminal': ['--'], 'kgx': ['--'], 'ptyxis': ['--'],
+    'konsole': ['-e'], 'xfce4-terminal': ['-x'], 'mate-terminal': ['-x'], 'terminator': ['-x'],
+    'tilix': ['-e'], 'lxterminal': ['-e'], 'qterminal': ['-e'], 'urxvt': ['-e'], 'st': ['-e'],
+    'x-terminal-emulator': ['-e'], 'xterm': ['-e'],
+}
+ALTRI_TERMINALI = ['xdg-terminal-exec', 'foot', 'alacritty', 'kitty', 'ghostty', 'wezterm', 'gnome-terminal',
+                   'kgx', 'ptyxis', 'konsole', 'xfce4-terminal', 'mate-terminal', 'terminator', 'tilix',
+                   'lxterminal', 'qterminal', 'x-terminal-emulator', 'urxvt', 'xterm']
+
+
+def _terminale_di_kathara():
+    """Il terminale impostato in Kathará (~/.config/kathara.conf, chiave "terminal"), se c'è."""
+    try:
+        with open(os.path.join(os.path.expanduser('~'), '.config', 'kathara.conf'), encoding='utf-8') as f:
+            t = json.load(f).get('terminal')
+        return t if isinstance(t, str) and t.strip() else None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def _terminali_candidati():
+    """[(eseguibile, opzioni)] in ordine: quello di Kathará, $TERMINAL, poi quelli noti; senza doppioni."""
+    nomi = [_terminale_di_kathara()]
+    try:
+        nomi += shlex.split(os.environ.get('TERMINAL', ''))[:1]
+    except ValueError:
+        pass
+    nomi += ALTRI_TERMINALI
+    out, visti = [], set()
+    for n in nomi:
+        exe = shutil.which(n) if n else None
+        if not exe or os.path.realpath(exe) in visti:
+            continue
+        visti.add(os.path.realpath(exe))
+        out.append((exe, OPZIONI_TERMINALE.get(os.path.basename(exe), ['-e'])))
+    return out
+
+
+def _env_finestra():
+    """Ambiente per un programma con finestra: nell'eseguibile PyInstaller si toglie il
+    LD_LIBRARY_PATH delle sue librerie (come per il browser), altrimenti il terminale non parte."""
+    env = dict(os.environ)
+    if getattr(sys, 'frozen', False):
+        orig = env.get('LD_LIBRARY_PATH_ORIG')
+        if orig is not None:
+            env['LD_LIBRARY_PATH'] = orig
+        else:
+            env.pop('LD_LIBRARY_PATH', None)
+    return env
+
+
 def apri_terminale(kathara, lab_path, dev):
     """Apre `kathara connect` in una nuova finestra. Ritorna (ok, messaggio, comando)."""
     args = [kathara or 'kathara', 'connect', '-d', lab_path, dev]
@@ -932,54 +1070,128 @@ def apri_terminale(kathara, lab_path, dev):
     if sys.platform.startswith('win'):
         subprocess.Popen(args, creationflags=subprocess.CREATE_NEW_CONSOLE)
         return True, 'Terminale aperto in una nuova finestra.', comando
-    candidati = [('gnome-terminal', ['--']), ('konsole', ['-e']), ('xfce4-terminal', ['-x']),
-                 ('mate-terminal', ['-x']), ('x-terminal-emulator', ['-e']), ('xterm', ['-e'])]
-    for prog, opz in candidati:
-        exe = shutil.which(prog)
-        if exe:
-            try:
-                subprocess.Popen([exe] + opz + args, stdin=subprocess.DEVNULL,
-                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                                 start_new_session=True)
-                return True, f"Terminale aperto con {prog}.", comando
-            except OSError:
+    for exe, opz in _terminali_candidati():
+        try:
+            p = subprocess.Popen([exe] + opz + args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True, env=_env_finestra())
+        except OSError:
+            continue
+        try:
+            # un terminale che non riesce ad aprirsi (niente schermo, opzioni sbagliate) esce subito
+            if p.wait(timeout=0.8) != 0:
                 continue
+        except subprocess.TimeoutExpired:
+            pass
+        return True, f"Terminale aperto con {os.path.basename(exe)}.", comando
     return False, 'Nessun terminale grafico trovato: copia il comando in un terminale.', comando
 
 
 def crea_archivio(base, lab, nome, formato):
-    """Archivio del lab senza l'XML del generatore (e senza la cartella shared/ vuota
-    che Kathará crea a ogni lstart), salvato nella cartella dei lab.
+    """Archivio del lab per la consegna: lo crea il motore (core/archivio.py), lo stesso del terminale.
     Ritorna (percorso, elenco dei file, comando equivalente, esclusi)."""
-    lab_dir = os.path.join(base, lab)
-    esclusi = [f"{lab}/{lab}.xml"]
-    shared = os.path.join(lab_dir, 'shared')
-    if os.path.isdir(shared) and not os.listdir(shared):
-        esclusi.append(f"{lab}/shared")
-    file = []
-    for radice, cartelle, nomi in os.walk(lab_dir):
-        cartelle[:] = sorted(c for c in cartelle if c != '__pycache__')
-        for n in sorted(nomi):
-            rel = os.path.relpath(os.path.join(radice, n), base).replace(os.sep, '/')
-            if rel not in esclusi:
-                file.append(rel)
-    if formato == 'zip':
-        dest = os.path.join(base, f"{nome}.zip")
-        with zipfile.ZipFile(dest, 'w', zipfile.ZIP_DEFLATED) as z:
-            for rel in file:
-                z.write(os.path.join(base, rel), rel)
-        comando = f"zip -r {nome}.zip {lab} -x " + ' '.join(
-            f"'{e}/'" if e.endswith('/shared') else f"'{e}'" for e in esclusi)
-    else:
-        dest = os.path.join(base, f"{nome}.tar.gz")
+    from core.archivio import crea_archivio as crea
+    return crea(base, lab, nome, formato)
 
-        def filtro(info):
-            if info.name in esclusi or '__pycache__' in info.name.split('/'):
-                return None
-            info.uid = info.gid = 0
-            info.uname = info.gname = ''
-            return info
-        with tarfile.open(dest, 'w:gz') as t:
-            t.add(lab_dir, arcname=lab, filter=filtro)
-        comando = ' '.join(['tar'] + [f"--exclude='{e}'" for e in esclusi] + [f"-czvf {nome}.tar.gz {lab}"])
-    return dest, file, comando, esclusi
+
+
+
+# -------------------------
+# Pagine web e apache2 (spiegazioni e bersagli in core/web.py, uguali per il terminale)
+# -------------------------
+def _diagnosi_rete(kathara, lab_path, dev, ip, chi, lav=None):
+    """(esito, spiegazione) quando la pagina non arriva per la rete: prima `ip route get` sul client
+    (senza rotta = gateway), poi traceroute per sapere quale router ferma i pacchetti."""
+    rc, out = esegui(kexec(kathara, lab_path, dev, ['ip', 'route', 'get', ip]), timeout=40)
+    if rc != 0:
+        return ('gateway', web.SENZA_GATEWAY) if 'unreachable' in out.lower() else None
+    if lav is not None:
+        lav.scrivi(f"\ntraceroute -n {ip}:")
+    rc, out = esegui(kexec(kathara, lab_path, dev, ['traceroute', '-n', '-w', '1', '-q', '1', '-m', '12', ip]),
+                     lav, timeout=60)
+    return web.spiega_traceroute(out, ip, chi) if 'traceroute to' in out else None
+
+
+def _links(kathara, lab_path, dev, indirizzo, lav=None, stato=None):
+    """(esito, spiegazione, testo) di links -dump da dev verso indirizzo."""
+    rc, out = esegui(kexec(kathara, lab_path, dev, web.comando_links(indirizzo)), lav, timeout=web.ATTESA + 40)
+    s = suggerimento(out) if rc != 0 else None
+    if s:
+        return 'errore', s.lstrip('-> '), out
+    esito, spiegazione = web.spiega_links(rc, out, indirizzo)
+    ip = web.ip_del_bersaglio(stato, indirizzo) if stato else None
+    if esito == 'rete' and ip:
+        d = _diagnosi_rete(kathara, lab_path, dev, ip, web.proprietari(stato), lav)
+        if d:
+            esito, spiegazione = d
+    return esito, spiegazione, out
+
+
+def pagina_web(kathara, lab_path, dev, indirizzo, lav, stato=None):
+    """Pannello del dispositivo: la pagina in Output e, se non arriva, perché."""
+    esito, spiegazione, _ = _links(kathara, lab_path, dev, indirizzo, lav, stato)
+    lav.scrivi(('\n' if esito == 'ok' else '\n-> ') + spiegazione)
+    lav.risultato = {'esito': esito, 'spiegazione': spiegazione}
+    return 0 if esito == 'ok' else 1
+
+
+def apache_attivi(kathara, lab_path, nomi):
+    """{server: True/False/None}: None se non si è potuto chiedere (es. dispositivo spento)."""
+    def chiedi(n):
+        rc, out = esegui(kexec(kathara, lab_path, n, ['systemctl', 'is-active', 'apache2']), timeout=40)
+        ultima = (out.strip().splitlines() or [''])[-1].strip()
+        return True if ultima == 'active' else (False if ultima in ('inactive', 'failed', 'activating', 'deactivating') else None)
+    return _parallelo(chiedi, nomi) if nomi else {}
+
+
+def verifica_web(kathara, lab_path, stato, client, lav, extra=None):
+    """Scheda Test: stato di apache2 su ogni server, poi links da `client` verso ogni IP e nome e, se
+    data, la pagina `extra` (anche un URL con il percorso, es. http://web.com/~guest/)."""
+    server, bersagli = web.server_web(stato), web.bersagli_web(stato)
+    if extra:
+        ip = web.ip_del_bersaglio(stato, extra)
+        chi = next((s['nome'] for s in server if ip in s['ip']), '') if ip else ''
+        bersagli = bersagli + [{'indirizzo': extra, 'server': chi, 'ip': ip, 'tipo': 'url', 'via': ''}]
+    attivi = apache_attivi(kathara, lab_path, [x['nome'] for x in server])
+    for x in server:
+        a = attivi.get(x['nome'])
+        lav.scrivi(f"{x['nome']}: apache2 " + ('attivo' if a else 'spento' if a is False else 'stato non letto'))
+
+    def prova(i):
+        b = bersagli[i]
+        esito, spiegazione, out = _links(kathara, lab_path, client, b['indirizzo'], stato=stato)
+        if esito == 'apache' and attivi.get(b['server']) is False:
+            spiegazione = f"apache2 è spento su {b['server']}: va avviato (systemctl start apache2)"
+        return dict(b, esito=esito, spiegazione=spiegazione, riga=web.prima_riga(out) if esito == 'ok' else '')
+    pagine = list(_parallelo(prova, list(range(len(bersagli)))).values())
+    for p in pagine:
+        lav.scrivi(f"{client} -> {p['indirizzo']}: " + ('ok, ' + p['riga'] if p['esito'] == 'ok' else p['spiegazione']))
+    lav.risultato = {'client': client, 'server': [dict(x, attivo=attivi.get(x['nome'])) for x in server], 'pagine': pagine}
+    ko = sum(p['esito'] != 'ok' for p in pagine) + sum(attivi.get(x['nome']) is not True for x in server)
+    lav.scrivi(f"Fatto: {ko} {'problema' if ko == 1 else 'problemi'}." if ko else 'Fatto: tutte le pagine arrivano.')
+    return 0
+
+
+def risoluzione(kathara, lab_path, stato, client, nome, lav):
+    """Fase 6, "Risoluzione di un nome": la catena dai file (core/risoluzione.py) e, sul lab acceso,
+    dig dal client e una domanda non ricorsiva a ogni server della catena, con la spiegazione."""
+    from core import risoluzione as ris
+    r = ris.controlla_nome(stato, client, nome)
+    lav.scrivi(f"Dai file ({client} -> {r['nome']}):")
+    for p in r['passi']:
+        lav.scrivi(('  ok   ' if p['ok'] else '  ??   ' if p['ok'] is None else '  NO   ') + p['testo']
+                   + (f"  -> {p['rimedio']}" if p['rimedio'] else ''))
+    prove = []
+    if kathara:
+        cmds = ris.comandi_dig(r['nome'], r['catena_ip'])
+        chi = [None] + [f"{s} ({ip})" for s, ip in zip(r['catena'], r['catena_ip'])]
+        for c, x in zip(cmds, chi):
+            rc, out = esegui(kexec(kathara, lab_path, client, c), timeout=30)
+            esito, spiegazione = ris.spiega_dig(out, r['nome'], x)
+            lav.scrivi(f"{' '.join(c)}: {esito} - {spiegazione}")
+            prove.append({'comando': ' '.join(c), 'chi': x, 'esito': esito, 'spiegazione': spiegazione, 'uscita': out[-1500:]})
+            if suggerimento(out):
+                lav.scrivi(suggerimento(out))
+                break
+    r['dig'] = prove
+    lav.risultato = r
+    return 0
